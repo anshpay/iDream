@@ -75,6 +75,9 @@ enum JITBootstrap {
         if !inLiveContainer && physMB >= 10_000 && Entitlements.memoryLimitAtLaunch >= 5_500 << 20 {
             return 1536
         }
+        if physMB <= 6_500 {
+            return 512
+        }
         return Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
     }()
     static let jitBytes: Int = {

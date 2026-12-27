@@ -175,7 +175,7 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 # ios/deps/include/slirp first when it holds libslirp's headers (they are all the engine takes from there).
 HUSK ?= $(if $(wildcard ../Husk/build/ios-arm64/sysroot/include/slirp/libslirp.h),../Husk,$(HOME)/Documents/Coding/Husk)
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),ios/deps,$(HUSK)/build/ios-arm64/sysroot)
-IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -mcpu=apple-m1 -g -Icore -Ihost -Idevices -I"$(IOS_DEPS)/include/slirp"
+IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -mcpu=apple-a12 -g -Icore -Ihost -Idevices -I"$(IOS_DEPS)/include/slirp"
 IB = build/ios
 IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/legacy_vmm.c host/legacy_vmm_policy.c host/snapshot.c host/dt_fixup.c host/net_slirp.c host/dns_proxy.c host/share.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
@@ -197,14 +197,14 @@ $(IB)/libhengevm.a: $(IOS_OBJ)
 	rm -f $@
 	xcrun --sdk iphoneos libtool -static -o $@ $(IOS_OBJ)
 # The translation layer (tl/) for the app's experimental Mac apps: its loader and disk-image reader, not the toy AppKit.
-TL_SRC = tl/loader/tl_loader.c tl/loader/tl_bundle.m tl/loader/tl_stubs.m tl/loader/tl_tlv.S tl/dmg/udif.c tl/dmg/volume.c tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c
+TL_SRC = tl/loader/tl_loader.c tl/loader/tl_arm83_rewrite.c tl/loader/tl_bundle.m tl/loader/tl_stubs.m tl/loader/tl_tlv.S tl/dmg/udif.c tl/dmg/volume.c tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c
 TL_IOS_OBJ = $(patsubst %,$(IB)/%.o,$(TL_SRC))
 # Henge's AppKit, for Mac apps with windows, and the table of its C symbols (made from these objects).
 TL_SHIM = $(wildcard tl/shim/appkit/*.m)
 TL_SHIM_IOS_OBJ = $(patsubst %,$(IB)/%.o,$(TL_SHIM))
 $(IB)/tl/%.o: tl/% tl/loader/*.h tl/dmg/*.h tl/shim/appkit/*.h
 	@mkdir -p $(dir $@)
-	$(IOS_CC) -O2 -mcpu=apple-m1 -g -Wall -Wno-unused-parameter -fblocks $(if $(filter %.m,$<),-fobjc-arc) -c $< -o $@
+	$(IOS_CC) -O2 -mcpu=apple-a12 -g -Wall -Wno-unused-parameter -fblocks $(if $(filter %.m,$<),-fobjc-arc) -c $< -o $@
 $(IB)/tl/shim/hk_symbols.c: $(TL_SHIM_IOS_OBJ) tl/shim/tools/hk_symbols.sh
 	@mkdir -p $(dir $@)
 	tl/shim/tools/hk_symbols.sh $@ $(TL_SHIM_IOS_OBJ)

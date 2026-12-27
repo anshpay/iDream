@@ -19,7 +19,7 @@ settings:
     SWIFT_OPTIMIZATION_LEVEL: "-O"
     GCC_OPTIMIZATION_LEVEL: "2"
     OTHER_CFLAGS:
-      - "-mcpu=apple-m1"
+      - "-mcpu=apple-a12"
     CLANG_C_LANGUAGE_STANDARD: c11
 
 packages:

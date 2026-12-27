@@ -1,5 +1,6 @@
 /* Henge's Mach-O loader for the Mac-app translation layer. See tl_loader.h. */
 #include "tl_loader.h"
+#include "tl_arm83_rewrite.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -155,6 +156,7 @@ void tl_host_init_region(TlHost *host, void *rx, void *rw, size_t bytes) {
     host->rw_diff = (intptr_t)((uint8_t *)rw - (uint8_t *)rx);
     host->size = bytes;
     host->used = 0;
+    tl_arm83_install_sigill_handler();
 }
 
 static uint8_t *region_take(size_t bytes) {
@@ -479,6 +481,41 @@ static int inplace_works(void) {
     return ok;
 }
 
+static void rewrite_exec_segment_arm83(TlImage *im, const TlSeg *g, uint8_t *rx_base, uint64_t copy_len) {
+    if (!tl_arm83_needed()) return;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)im->slice;
+    const uint8_t *lc_p = im->slice + sizeof(*mh);
+    const uint8_t *lc_end = lc_p + mh->sizeofcmds;
+    if (lc_end > im->slice + im->slicelen) return;
+    TlArm83Stats stats = {0};
+    size_t total = 0;
+    for (uint32_t ci = 0; ci < mh->ncmds && lc_p + sizeof(struct load_command) <= lc_end; ci++) {
+        const struct load_command *lc = (const void *)lc_p;
+        if (lc->cmdsize < sizeof(*lc) || lc_p + lc->cmdsize > lc_end) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const void *)lc;
+            if (seg->vmaddr == g->vmaddr && seg->filesize == g->filesize &&
+                lc->cmdsize >= sizeof(*seg) + (size_t)seg->nsects * sizeof(struct section_64)) {
+                const struct section_64 *sects = (const void *)(seg + 1);
+                for (uint32_t si = 0; si < seg->nsects; si++) {
+                    uint32_t flags = sects[si].flags;
+                    if (!(flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))) continue;
+                    if (sects[si].addr < g->vmaddr || sects[si].size < 4) continue;
+                    uint64_t off = sects[si].addr - g->vmaddr;
+                    if (off >= copy_len || sects[si].size > copy_len - off || (off & 3u)) continue;
+                    uint32_t *rw_code = (uint32_t *)(rx_base + off + g_host->rw_diff);
+                    total += tl_arm83_rewrite_code(rw_code, (size_t)sects[si].size, &stats);
+                }
+            }
+        }
+        lc_p += lc->cmdsize;
+    }
+    if (total > 0) {
+        tl_log("arm83: rewrote %zu insns in %s (%s): sb=%zu dit=%zu ecv=%zu lrcpc2=%zu frint=%zu",
+               total, im->path, g->name, stats.sb, stats.dit, stats.ecv, stats.lrcpc2, stats.frint_idiom);
+    }
+}
+
 static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
     uint8_t *base = mmap(NULL, im->vmsize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED) { set_err(err, errlen, "%s: no address space (%s)", im->path, strerror(errno)); return -1; }
@@ -495,6 +532,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
             uint8_t *rx = region_take(span);
             if (!rx) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
             code_write(rx, im->slice + g->fileoff, copy);
+            rewrite_exec_segment_arm83(im, g, rx, copy);
             code_finish(rx, span);
             if (alias_code(dst, rx, span)) { set_err(err, errlen, "%s: cannot map code segment %s", im->path, g->name); return -1; }
         } else {
@@ -523,6 +561,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
         if (g->fileoff + copy > im->slicelen) { set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name); return -1; }
         if (g->prot & VM_PROT_EXECUTE) {
             code_write(dst, im->slice + g->fileoff, copy); /* the rest of the region is still zero: it is never reused */
+            rewrite_exec_segment_arm83(im, g, dst, copy);
             code_finish(dst, span);
         } else {
             if (g_data_inplace == 1) {
