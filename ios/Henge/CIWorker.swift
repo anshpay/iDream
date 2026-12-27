@@ -117,25 +117,33 @@ final class CIWorker: ObservableObject {
         // Clean legacy token and opt-in marker out of Documents/CI if present from earlier builds.
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".token"))
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".enabled"))
-        let workDir = ciRootURL.appendingPathComponent("work", isDirectory: true)
-        if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for url in items {
-                if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                   mtime < cutoff {
-                    if (try? fm.removeItem(at: url)) != nil { prunedCI = true }
+        for workDir in [
+            ciRootURL.appendingPathComponent("work", isDirectory: true),
+            ciRootURL.appendingPathComponent("immutable/work", isDirectory: true)
+        ] {
+            if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for url in items {
+                    if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                       mtime < cutoff {
+                        if (try? fm.removeItem(at: url)) != nil { prunedCI = true }
+                    }
                 }
             }
         }
-        let binDir = ciRootURL.appendingPathComponent("bin", isDirectory: true)
-        if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]),
-           items.count > 24 {
-            let sorted = items.sorted {
-                let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                return a > b
-            }
-            for old in sorted.dropFirst(24) {
-                if (try? fm.removeItem(at: old)) != nil { prunedCI = true }
+        for binDir in [
+            ciRootURL.appendingPathComponent("bin", isDirectory: true),
+            ciRootURL.appendingPathComponent("immutable/bin", isDirectory: true)
+        ] {
+            if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]),
+               items.count > 24 {
+                let sorted = items.sorted {
+                    let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                    let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                    return a > b
+                }
+                for old in sorted.dropFirst(24) {
+                    if (try? fm.removeItem(at: old)) != nil { prunedCI = true }
+                }
             }
         }
         return prunedCI

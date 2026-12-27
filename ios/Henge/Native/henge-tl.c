@@ -520,7 +520,8 @@ static int guest_pthread_create_refused(pthread_t *thread, const pthread_attr_t 
 
 static int guest_pthread_detach(pthread_t thread) {
     /* Refuse detaching the supervised main guest thread: Darwin wakes pthread_join early on detach. */
-    if (atomic_load(&g_ci_main_guest_active) && pthread_equal(thread, g_ci_main_guest_tid)) {
+    if (atomic_load_explicit(&g_ci_main_guest_active, memory_order_acquire) &&
+        pthread_equal(thread, g_ci_main_guest_tid)) {
         return EPERM;
     }
     return pthread_detach(thread);
@@ -690,6 +691,9 @@ typedef struct CiRunState {
 
 static void *ci_run_thread(void *opaque) {
     CiRunState *s = opaque;
+    /* Publish supervised thread ID inside the child BEFORE any guest constructor or main() instruction runs. */
+    g_ci_main_guest_tid = pthread_self();
+    atomic_store_explicit(&g_ci_main_guest_active, 1, memory_order_release);
     int rc = tl_run_main(s->exe, s->argc, s->argv, s->envp);
     atomic_store(&exit_code, rc & 0xFF);
     fflush(NULL);
@@ -871,6 +875,7 @@ int henge_tl_run_ci(const char *path,
         g_ci_host.on_missing_call = ci_on_missing_call;
         g_ci_host.case_insensitive_fs = 1;
         g_ci_host.snapshot_data = 1;
+        g_ci_host.require_snapshot = 1;
         g_ci_host.defer_init = 1;
         g_ci_host.environ_ptr = ci_environ_ptr;
         g_ci_host_init = 1;
@@ -914,10 +919,11 @@ int henge_tl_run_ci(const char *path,
 
     int exe_was_dirty = tl_image_needs_reset(exe);
     if (!tl_reset_all_ns0_dirty()) {
-        snprintf(err, errlen, "A previously executed image or dependency lacks a complete writable-segment snapshot; cannot safely re-run in-process.");
+        atomic_store(&g_ci_wedged, 1);
+        snprintf(err, errlen, "A previously executed image or dependency lacks a complete writable-segment snapshot; worker fenced until iDream relaunch.");
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
-        return -1;
+        return -2;
     }
     if (cap) cap->snapshot_reset = exe_was_dirty ? 1 : 0;
 
@@ -970,20 +976,6 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
 
-    char prev_cwd[1024] = "";
-    int changed_cwd = 0;
-    if (cwd && *cwd) {
-        if (getcwd(prev_cwd, sizeof prev_cwd) == NULL || chdir(cwd) != 0) {
-            snprintf(err, errlen, "Failed to chdir to %s: %s", cwd, strerror(errno));
-            free(av); free(ev);
-            pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
-            atomic_store(&g_ci_in_flight, 0);
-            pthread_mutex_unlock(&g_ci_mu);
-            return -1;
-        }
-        changed_cwd = 1;
-    }
-
     const char *actual_in = (in_path && *in_path) ? in_path : "/dev/null";
     int in_fd = open(actual_in, O_RDONLY);
     int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
@@ -993,7 +985,6 @@ int henge_tl_run_ci(const char *path,
         if (in_fd >= 0) close(in_fd);
         if (out_pipe[0] >= 0) close(out_pipe[0]), close(out_pipe[1]);
         if (err_pipe[0] >= 0) close(err_pipe[0]), close(err_pipe[1]);
-        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
         free(av); free(ev);
         pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
         atomic_store(&g_ci_in_flight, 0);
@@ -1007,7 +998,6 @@ int henge_tl_run_ci(const char *path,
     if (!out_d || !err_d || !state) {
         free(out_d); free(err_d); free(state);
         close(in_fd); close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
-        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
         free(av); free(ev);
         pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
         snprintf(err, errlen, "Out of memory allocating CI capture state.");
@@ -1030,20 +1020,63 @@ int henge_tl_run_ci(const char *path,
     int out_t_ok = (pthread_create(&out_t, NULL, ci_pipe_drain_thread, out_d) == 0);
     int err_t_ok = out_t_ok && (pthread_create(&err_t, NULL, ci_pipe_drain_thread, err_d) == 0);
     if (!err_t_ok) {
+        int rb_failed = 0;
         close(out_pipe[1]);
         close(err_pipe[1]);
-        if (out_t_ok) { pthread_join(out_t, NULL); pthread_cond_destroy(&out_d->cond); pthread_mutex_destroy(&out_d->mu); free(out_d); }
-        else { close(out_pipe[0]); pthread_cond_destroy(&out_d->cond); pthread_mutex_destroy(&out_d->mu); free(out_d); }
+        if (out_t_ok) {
+            struct timespec rb_dl;
+            clock_gettime(CLOCK_REALTIME, &rb_dl);
+            rb_dl.tv_sec += 2;
+            if (!ci_pipe_drain_wait_and_finish(out_d, out_t, &rb_dl, NULL, NULL)) rb_failed = 1;
+        } else {
+            close(out_pipe[0]); pthread_cond_destroy(&out_d->cond); pthread_mutex_destroy(&out_d->mu); free(out_d);
+        }
         close(err_pipe[0]); pthread_cond_destroy(&err_d->cond); pthread_mutex_destroy(&err_d->mu); free(err_d);
         free(state);
         close(in_fd);
-        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
         free(av); free(ev);
         pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
+        if (rb_failed) {
+            atomic_store(&g_ci_wedged, 1);
+            snprintf(err, errlen, "Failed to spawn stdio capture threads and partial drainer cleanup timed out; worker fenced.");
+            atomic_store(&g_ci_in_flight, 0);
+            pthread_mutex_unlock(&g_ci_mu);
+            return -2;
+        }
         snprintf(err, errlen, "Failed to spawn stdio capture threads.");
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
+    }
+
+    /* Change cwd only after all non-mutating setup (open, pipes, drainer threads) succeeds. */
+    char prev_cwd[1024] = "";
+    int changed_cwd = 0;
+    if (cwd && *cwd) {
+        if (getcwd(prev_cwd, sizeof prev_cwd) == NULL || chdir(cwd) != 0) {
+            int e = errno;
+            close(in_fd); close(out_pipe[1]); close(err_pipe[1]);
+            struct timespec rb_dl;
+            clock_gettime(CLOCK_REALTIME, &rb_dl);
+            rb_dl.tv_sec += 2;
+            int out_rb = ci_pipe_drain_wait_and_finish(out_d, out_t, &rb_dl, NULL, NULL);
+            int err_rb = ci_pipe_drain_wait_and_finish(err_d, err_t, &rb_dl, NULL, NULL);
+            free(state);
+            free(av); free(ev);
+            pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
+            if (!out_rb || !err_rb) {
+                atomic_store(&g_ci_wedged, 1);
+                snprintf(err, errlen, "Failed to chdir to %s (%s) and capture cleanup timed out; worker fenced.", cwd, strerror(e));
+                atomic_store(&g_ci_in_flight, 0);
+                pthread_mutex_unlock(&g_ci_mu);
+                return -2;
+            }
+            snprintf(err, errlen, "Failed to chdir to %s: %s", cwd, strerror(e));
+            atomic_store(&g_ci_in_flight, 0);
+            pthread_mutex_unlock(&g_ci_mu);
+            return -1;
+        }
+        changed_cwd = 1;
     }
 
     state->exe = exe;
@@ -1109,15 +1142,12 @@ int henge_tl_run_ci(const char *path,
     if (timeout_sec > 0) exec_deadline.tv_sec += timeout_sec;
     else exec_deadline.tv_sec += 3600;
 
+    atomic_store_explicit(&g_ci_main_guest_active, 0, memory_order_release);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     int started = pthread_create(&state->guest_tid, &attr, ci_run_thread, state) == 0;
     pthread_attr_destroy(&attr);
-    if (started) {
-        g_ci_main_guest_tid = state->guest_tid;
-        atomic_store(&g_ci_main_guest_active, 1);
-    }
 
     int timed_out = 0;
     int joiner_failed = 0;

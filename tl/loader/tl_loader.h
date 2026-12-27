@@ -66,6 +66,8 @@ typedef struct TlHost {
     int case_insensitive_fs;
     /* Snapshot writable segments after fixup so tl_reset_image() can re-run cached images cleanly. */
     int snapshot_data;
+    /* Reject any image (including dlopen'd libs) that cannot be snapshotted cleanly before initialization. */
+    int require_snapshot;
     /* Defer run_initializers() from top-level tl_load()/tl_reset_image() into tl_run_main() on the guest thread. */
     int defer_init;
     /* Optional per-run environ pointer for ns == 0 (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
