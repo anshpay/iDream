@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <libkern/OSByteOrder.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -209,9 +210,19 @@ static void guest_exit(int code) {
     pthread_exit(NULL);
 }
 
+/* Closing host stdin/stdout/stderr would destroy the shared FILE* streams for subsequent CI runs. */
+static int guest_fclose(FILE *fp) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        fflush(fp);
+        return 0;
+    }
+    return fclose(fp);
+}
+
 static void *shim_lookup(const char *install_name, const char *symbol) {
-    if (!strstr(install_name, "libSystem")) return NULL;
+    if (!strstr(install_name, "libSystem") && strncmp(install_name, "/usr/lib/system/", 16) != 0) return NULL;
     if (!strcmp(symbol, "_exit") || !strcmp(symbol, "__exit") || !strcmp(symbol, "__Exit") || !strcmp(symbol, "_quick_exit")) return (void *)guest_exit;
+    if (!strcmp(symbol, "_fclose")) return (void *)guest_fclose;
     return NULL;
 }
 
@@ -294,20 +305,17 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
 static pthread_mutex_t g_ci_mu = PTHREAD_MUTEX_INITIALIZER;
 static TlHost g_ci_host;
 static int g_ci_host_init = 0;
+static _Atomic size_t g_ci_jit_used = 0;
+static _Atomic size_t g_ci_jit_total = 0;
 static _Atomic int g_ci_jobs_run = 0;
 static _Atomic int g_ci_in_flight = 0;
 
 size_t henge_tl_ci_jit_used(void) {
-    pthread_mutex_lock(&g_ci_mu);
-    size_t u = g_ci_host_init ? g_ci_host.used : 0;
-    pthread_mutex_unlock(&g_ci_mu);
-    return u;
+    return atomic_load(&g_ci_jit_used);
 }
 
 size_t henge_tl_ci_jit_total(void) {
-    pthread_mutex_lock(&g_ci_mu);
-    size_t s = g_ci_host_init ? g_ci_host.size : 0;
-    pthread_mutex_unlock(&g_ci_mu);
+    size_t s = atomic_load(&g_ci_jit_total);
     if (!s) {
         HengeDualMapping *jit = henge_ios_jit_get_mapping();
         if (jit) s = jit->size;
@@ -360,7 +368,9 @@ int henge_tl_run_ci(const char *path,
         g_ci_host.processes_as_threads = 1;
         g_ci_host.soft_missing = 1;
         g_ci_host.case_insensitive_fs = 1;
+        g_ci_host.snapshot_data = 1;
         g_ci_host_init = 1;
+        atomic_store(&g_ci_jit_total, g_ci_host.size);
         atomic_store(&henge_tl_ran, 1);
     }
     if (g_ci_host.size > (4u << 20) && g_ci_host.used > g_ci_host.size - (4u << 20)) {
@@ -373,6 +383,7 @@ int henge_tl_run_ci(const char *path,
     fprintf(stderr, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
             path, g_ci_host.used >> 20, g_ci_host.size >> 20);
     TlImage *exe = tl_load(&g_ci_host, path, err, errlen);
+    atomic_store(&g_ci_jit_used, g_ci_host.used);
     if (!exe) {
         fprintf(stderr, "henge: ci: load failed: %s\n", err);
         atomic_store(&g_ci_in_flight, 0);
@@ -395,16 +406,37 @@ int henge_tl_run_ci(const char *path,
     const char **ev = calloc((size_t)(envc > 0 ? envc : 0) + 2, sizeof(char *));
     int ei = 0;
     int has_home = 0;
+    char **saved_env_keys = envc > 0 ? calloc((size_t)envc, sizeof(char *)) : NULL;
+    char **saved_env_vals = envc > 0 ? calloc((size_t)envc, sizeof(char *)) : NULL;
+    int n_saved_env = 0;
     if (envc > 0 && envp) {
         for (int i = 0; i < envc; i++) {
             if (envp[i]) {
                 if (strncmp(envp[i], "HOME=", 5) == 0) has_home = 1;
                 ev[ei++] = envp[i];
+                const char *eq = strchr(envp[i], '=');
+                if (eq && eq > envp[i] && saved_env_keys && saved_env_vals) {
+                    size_t klen = (size_t)(eq - envp[i]);
+                    char *k = malloc(klen + 1);
+                    if (k) {
+                        memcpy(k, envp[i], klen);
+                        k[klen] = '\0';
+                        const char *prev = getenv(k);
+                        saved_env_keys[n_saved_env] = k;
+                        saved_env_vals[n_saved_env] = prev ? strdup(prev) : NULL;
+                        n_saved_env++;
+                        setenv(k, eq + 1, 1);
+                    }
+                }
             }
         }
     }
     if (!has_home) ev[ei++] = home_buf;
     ev[ei] = NULL;
+
+    if (tl_image_runs(exe) > 0) {
+        (void)tl_reset_image(exe);
+    }
 
     char prev_cwd[1024] = "";
     int changed_cwd = 0;
@@ -418,6 +450,13 @@ int henge_tl_run_ci(const char *path,
     int saved0 = dup(0), saved1 = dup(1), saved2 = dup(2);
     if (in_fd >= 0) dup2(in_fd, 0);
     if (out >= 0) dup2(out, 1), dup2(out, 2);
+    fpurge(stdin);
+    clearerr(stdin);
+    clearerr(stdout);
+    clearerr(stderr);
+    optind = 1;
+    optreset = 1;
+    opterr = 1;
     atomic_store(&exit_code, -1);
     CiRunArgs a = {exe, ac, av, ev};
     pthread_attr_t attr;
@@ -428,12 +467,24 @@ int henge_tl_run_ci(const char *path,
     pthread_attr_destroy(&attr);
     if (started) pthread_join(t, NULL);
     fflush(NULL);
+    fpurge(stdin);
+    clearerr(stdin);
+    clearerr(stdout);
+    clearerr(stderr);
     if (saved0 >= 0) dup2(saved0, 0), close(saved0);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
     if (in_fd >= 0) close(in_fd);
     if (out >= 0) close(out);
     if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
+    for (int i = n_saved_env - 1; i >= 0; i--) {
+        if (saved_env_vals[i]) setenv(saved_env_keys[i], saved_env_vals[i], 1);
+        else unsetenv(saved_env_keys[i]);
+        free(saved_env_keys[i]);
+        free(saved_env_vals[i]);
+    }
+    free(saved_env_keys);
+    free(saved_env_vals);
     free(av);
     free(ev);
     int code = started ? atomic_load(&exit_code) : -1;

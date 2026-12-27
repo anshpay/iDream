@@ -72,6 +72,10 @@ struct TlImage {
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
     int ns;          /* the "process" it belongs to: 0 the program, 1.. what it started (processes as threads) */
     time_t file_mtime;
+    uint8_t *clean_segs[TL_MAX_SEGS];
+    uint64_t clean_sizes[TL_MAX_SEGS];
+    int has_clean_snap;
+    int run_count;
     TlImage *next;
 };
 
@@ -101,6 +105,8 @@ static TlProc *g_procs[TL_MAX_NS];
 static int g_main_argc; /* the program's own arguments (not its host's), once its main runs */
 static char **g_main_argv;
 static char **g_main_envp;
+static const char **g_main_vec;
+static char *g_main_exe_path;
 static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2782,9 +2788,70 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
         if (!map) { set_err(err, errlen, "this host's Objective-C runtime cannot take images (needs iOS 16 or macOS 13)"); pthread_mutex_unlock(&g_lock); return NULL; }
         map((unsigned)nobjc, paths, mhs);
     }
+    if (g_host->snapshot_data) {
+        for (int i = 0; i < n; i++) {
+            TlImage *im = batch[i];
+            if (!im || im->has_clean_snap || has_objc(im)) continue;
+            size_t total = 0;
+            for (int s = 0; s < im->nsegs; s++) {
+                TlSeg *g = &im->segs[s];
+                if (!g->vmsize || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                total += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+            }
+            if (total == 0 || total > (64u << 20)) continue;
+            int ok = 1;
+            for (int s = 0; s < im->nsegs; s++) {
+                TlSeg *g = &im->segs[s];
+                if (!g->vmsize || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+                uint8_t *snap = malloc((size_t)span);
+                if (!snap) { ok = 0; break; }
+                memcpy(snap, (uint8_t *)(g->vmaddr + im->slide), (size_t)span);
+                im->clean_segs[s] = snap;
+                im->clean_sizes[s] = span;
+            }
+            if (!ok) {
+                for (int s = 0; s < im->nsegs; s++) {
+                    free(im->clean_segs[s]);
+                    im->clean_segs[s] = NULL;
+                    im->clean_sizes[s] = 0;
+                }
+            } else {
+                im->has_clean_snap = 1;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_lock);
     run_initializers(exe);
     return exe;
+}
+
+static void reset_image_rec(TlImage *im) {
+    if (!im || im->visiting) return;
+    im->visiting = 1;
+    for (int i = 0; i < im->ndeps; i++)
+        if (im->deps[i].tl) reset_image_rec(im->deps[i].tl);
+    if (im->has_clean_snap) {
+        for (int i = 0; i < im->nsegs; i++) {
+            if (im->clean_segs[i]) {
+                TlSeg *g = &im->segs[i];
+                memcpy((uint8_t *)(g->vmaddr + im->slide), im->clean_segs[i], (size_t)im->clean_sizes[i]);
+            }
+        }
+        im->initialized = 0;
+    }
+    im->visiting = 0;
+}
+
+int tl_image_runs(const TlImage *im) { return im ? im->run_count : 0; }
+
+int tl_reset_image(TlImage *im) {
+    if (!im || !im->has_clean_snap) return 0;
+    pthread_mutex_lock(&g_lock);
+    reset_image_rec(im);
+    pthread_mutex_unlock(&g_lock);
+    run_initializers(im);
+    return 1;
 }
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
@@ -2819,12 +2886,17 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     char *exe_path = NULL;
     if (asprintf(&exe_path, "executable_path=%s", exe->path) > 0) v[argc + ne + 2] = exe_path;
     if (exe->ns == 0) {
+        free(g_main_vec);
+        free(g_main_exe_path);
+        g_main_vec = v;
+        g_main_exe_path = exe_path;
         g_main_argc = argc;
         g_main_argv = (char **)v;
         g_main_envp = (char **)(v + argc + 1);
         g_main = exe;
         g_ns_main[0] = exe;
     }
+    exe->run_count++;
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     return entry(argc, v, v + argc + 1, v + argc + ne + 2);
 }

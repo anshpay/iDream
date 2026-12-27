@@ -31,12 +31,18 @@ final class CIWorker {
                 let params = NWParameters.tcp
                 params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: Self.port)!)
                 let listener = try NWListener(using: params)
-                listener.stateUpdateHandler = { state in
+                listener.stateUpdateHandler = { [weak self] state in
                     switch state {
                     case .ready:
                         HengeLog.log("ci", "CI worker listening on 127.0.0.1:\(Self.port)")
                     case .failed(let err):
                         HengeLog.log("ci", "CI worker listener failed: \(err)")
+                        listener.cancel()
+                        self?.listener = nil
+                        self?.started = false
+                    case .cancelled:
+                        self?.listener = nil
+                        self?.started = false
                     default:
                         break
                     }
@@ -98,7 +104,8 @@ final class CIWorker {
         for line in lines.dropFirst() {
             if line.lowercased().hasPrefix("content-length:") {
                 let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                contentLength = Int(val) ?? 0
+                guard let parsed = Int(val), parsed >= 0, parsed <= Self.maxRequestBytes else { return nil }
+                contentLength = parsed
             }
         }
         let bodyStart = sep.upperBound
@@ -135,6 +142,7 @@ final class CIWorker {
         if req.method == "GET" && route == "/health" {
             let jitUsed = Int(henge_tl_ci_jit_used())
             let jitTotal = Int(henge_tl_ci_jit_total())
+            let jitReady = jitTotal > 0 && JITBootstrap.ready
             let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
             let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? ""
             let payload: [String: Any] = [
@@ -143,7 +151,7 @@ final class CIWorker {
                 "version": version,
                 "build": build,
                 "uptime_sec": Int(CFAbsoluteTimeGetCurrent() - startTime),
-                "jit_ready": JITBootstrap.ready,
+                "jit_ready": jitReady,
                 "jit_used_bytes": jitUsed,
                 "jit_total_bytes": jitTotal,
                 "jit_remaining_bytes": max(0, jitTotal - jitUsed),
@@ -155,13 +163,19 @@ final class CIWorker {
             return
         }
         if req.method == "POST" && route == "/run" {
+            if henge_tl_ci_jit_total() == 0 || !JITBootstrap.ready {
+                sendJSON(503, ["ok": false, "error": "JIT prewarm not ready yet"], on: conn)
+                return
+            }
             guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
                   let rawPath = json["path"] as? String, !rawPath.isEmpty else {
                 sendJSON(400, ["ok": false, "error": "Missing 'path' in JSON body"], on: conn)
                 return
             }
             let binPath = resolveDocPath(rawPath)
-            let extraArgs = (json["args"] as? [String]) ?? []
+            let extraArgs = ((json["args"] as? [String]) ?? []).map { arg in
+                (arg == "/Documents" || arg.hasPrefix("/Documents/")) ? resolveDocPath(arg) : arg
+            }
             let envMap = (json["env"] as? [String: String]) ?? [:]
             let rawCwd = json["cwd"] as? String
             let cwdPath = rawCwd.map(resolveDocPath) ?? docsURL.appendingPathComponent("CI", isDirectory: true).path
