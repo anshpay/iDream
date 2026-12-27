@@ -1,0 +1,37 @@
+name: iPad Mac CI (A12Z Native)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jq_expr:
+        description: "jq expression to evaluate natively on A12Z iPad"
+        required: false
+        default: "--version"
+
+jobs:
+  macos-arm64-on-ipad:
+    runs-on: [self-hosted, ipad-macos, arm64-darwin]
+    steps:
+      - name: Check iPad CIWorker Health & JIT
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec --health
+
+      - name: Run Native Apple Silicon Hello (C) on A12Z iPad
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec "/Documents/Mac Apps/Hello (C)"
+
+      - name: Run Native Apple Silicon jq (arm64 macOS) on A12Z iPad
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec "/Documents/Mac Apps/jq-macos-arm64" -- ${{ inputs.jq_expr }}
+
+      - name: Run Native Apple Silicon ripgrep (arm64 macOS) on A12Z iPad
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec "/Documents/Mac Apps/rg-macos-arm64" -- --version
