@@ -121,6 +121,7 @@ static TlImage *g_active_dlopen[512]; /* ns == 0 libraries dynamically opened du
 static int g_nactive_dlopen;
 static TlImage *g_active_exec; /* currently executing ns == 0 main image */
 static uint64_t g_ci_run_gen; /* incremented per top-level ns == 0 load for cross-job dlopen binding freshness */
+static int g_loading_is_dlopen; /* 1 while load_and_link() is loading a dynamic library (!allow_defer) */
 static TlImage *g_pending[512];
 static int g_npending;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2176,9 +2177,12 @@ static uint64_t image_lookup_graph_rec(TlImage *im, const char *sym, int *found,
     return 0;
 }
 
-static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found, int *used_main, int *used_dlopen) {
+static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
+                            int *used_pending, int *used_main, int *used_dlopen, int *used_host) {
+    if (used_pending) *used_pending = 0;
     if (used_main) *used_main = 0;
     if (used_dlopen) *used_dlopen = 0;
+    if (used_host) *used_host = 0;
     if (g_loading_ns == 0) {
         TlVisitSet vs;
         vs.count = 0;
@@ -2189,7 +2193,7 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found, int
         for (int i = 0; i < g_npending; i++) {
             uint64_t v = image_lookup_graph_rec(g_pending[i], sym, found, &vs);
             if (*found) {
-                if (used_main) *used_main = 1;
+                if (used_pending) *used_pending = 1;
                 return v;
             }
         }
@@ -2207,7 +2211,9 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found, int
                 return v;
             }
         }
-        return host_symbol(RTLD_DEFAULT, NULL, sym, found);
+        uint64_t hv = host_symbol(RTLD_DEFAULT, NULL, sym, found);
+        if (*found && used_host) *used_host = 1;
+        return hv;
     }
     for (TlImage *im = g_images; im; im = im->next) {
         if (im->ns != g_loading_ns) continue;
@@ -2228,16 +2234,16 @@ static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *f
         return main_of(im->ns) ? image_export(main_of(im->ns), sym, found) : 0;
     }
     if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP) {
-        int used_main = 0, used_dlopen = 0;
-        uint64_t v = flat_lookup(im, sym, found, &used_main, &used_dlopen);
+        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0;
+        uint64_t v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host);
         if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
-            if (used_main || !*found) {
+            if (used_pending || used_main || used_dlopen || used_host || !*found) {
                 im->has_main_bind = 1;
                 im->bound_main = g_main;
-            }
-            if (used_dlopen || (!*found && g_nactive_dlopen > 0)) {
-                im->has_dlopen_bind = 1;
-                im->bound_run_gen = g_ci_run_gen;
+                if (g_loading_is_dlopen || used_dlopen || used_host || !*found) {
+                    im->has_dlopen_bind = 1;
+                    im->bound_run_gen = g_ci_run_gen;
+                }
             }
         }
         return v;
@@ -2245,16 +2251,16 @@ static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *f
     if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
         uint64_t v = host_symbol(RTLD_DEFAULT, NULL, sym, found);
         if (*found) return v;
-        int used_main = 0, used_dlopen = 0;
-        v = flat_lookup(im, sym, found, &used_main, &used_dlopen);
+        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0;
+        v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host);
         if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
-            if (used_main || !*found) {
+            if (used_pending || used_main || used_dlopen || used_host || !*found) {
                 im->has_main_bind = 1;
                 im->bound_main = g_main;
-            }
-            if (used_dlopen || (!*found && g_nactive_dlopen > 0)) {
-                im->has_dlopen_bind = 1;
-                im->bound_run_gen = g_ci_run_gen;
+                if (g_loading_is_dlopen || used_dlopen || used_host || !*found) {
+                    im->has_dlopen_bind = 1;
+                    im->bound_run_gen = g_ci_run_gen;
+                }
             }
         }
         return v;
@@ -2938,32 +2944,32 @@ static int image_file_matches(const TlImage *im) {
            im->maplen == (size_t)st.st_size;
 }
 
-static int image_entry_fresh(const TlImage *im, const TlImage *expected_main) {
+static int image_entry_fresh(const TlImage *im, const TlImage *expected_main, uint64_t expected_run_gen) {
     if (!image_file_matches(im)) return 0;
     if (im->ns == 0 && im->has_main_bind && im->bound_main != expected_main) return 0;
-    if (im->ns == 0 && im->has_dlopen_bind && im->bound_run_gen != g_ci_run_gen) return 0;
+    if (im->ns == 0 && im->has_dlopen_bind && im->bound_run_gen != expected_run_gen) return 0;
     return 1;
 }
 
-static int image_tree_fresh_rec(TlImage *im, const TlImage *expected_main, TlVisitSet *vs) {
+static int image_tree_fresh_rec(TlImage *im, const TlImage *expected_main, uint64_t expected_run_gen, TlVisitSet *vs) {
     if (!visit_mark(vs, im)) return 1;
-    if (!image_entry_fresh(im, expected_main)) return 0;
+    if (!image_entry_fresh(im, expected_main, expected_run_gen)) return 0;
     for (int i = 0; i < im->ndeps; i++) {
-        if (im->deps[i].tl && !image_tree_fresh_rec(im->deps[i].tl, expected_main, vs)) return 0;
+        if (im->deps[i].tl && !image_tree_fresh_rec(im->deps[i].tl, expected_main, expected_run_gen, vs)) return 0;
     }
     return 1;
 }
 
-static int collect_stale_tree_rec(TlImage *im, const TlImage *expected_main, TlVisitSet *vs, TlImage **out, int *nout, int max_out) {
+static int collect_stale_tree_rec(TlImage *im, const TlImage *expected_main, uint64_t expected_run_gen, TlVisitSet *vs, TlImage **out, int *nout, int max_out) {
     if (!visit_mark(vs, im)) {
         for (int i = 0; i < *nout; i++) {
             if (out[i] == im) return 1;
         }
         return 0;
     }
-    int stale = !image_entry_fresh(im, expected_main);
+    int stale = !image_entry_fresh(im, expected_main, expected_run_gen);
     for (int i = 0; i < im->ndeps; i++) {
-        if (im->deps[i].tl && collect_stale_tree_rec(im->deps[i].tl, expected_main, vs, out, nout, max_out)) stale = 1;
+        if (im->deps[i].tl && collect_stale_tree_rec(im->deps[i].tl, expected_main, expected_run_gen, vs, out, nout, max_out)) stale = 1;
     }
     if (stale && *nout < max_out) {
         out[(*nout)++] = im;
@@ -2980,7 +2986,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
             const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : g_main;
             TlVisitSet vs;
             vs.count = 0;
-            if (image_tree_fresh_rec(im, expected_main, &vs)) {
+            if (image_tree_fresh_rec(im, expected_main, g_ci_run_gen, &vs)) {
                 if (im->fmh && im->fmh->filetype == MH_EXECUTE) {
                     if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
                     if (im->ns == 0) g_main = im;
@@ -2997,7 +3003,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
         int nevict = 0;
         TlVisitSet vs_d;
         vs_d.count = 0;
-        (void)collect_stale_tree_rec(stale, stale_expected_main, &vs_d, to_evict, &nevict, 1024);
+        (void)collect_stale_tree_rec(stale, stale_expected_main, g_ci_run_gen, &vs_d, to_evict, &nevict, 1024);
         int has_root = 0;
         for (int i = 0; i < nevict; i++) {
             if (to_evict[i] == stale) { has_root = 1; break; }
@@ -3092,6 +3098,7 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     pthread_mutex_lock(&g_lock);
     g_npending = 0;
     g_loading_ns = ns;
+    g_loading_is_dlopen = !allow_defer;
     if (allow_defer && ns == 0) {
         g_nactive_dlopen = 0;
         g_active_exec = NULL;
@@ -3294,7 +3301,7 @@ int tl_image_is_cached(const char *path) {
             const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : g_main;
             TlVisitSet vs;
             vs.count = 0;
-            cached = image_tree_fresh_rec(im, expected_main, &vs);
+            cached = image_tree_fresh_rec(im, expected_main, g_ci_run_gen + 1, &vs);
             break;
         }
     }
