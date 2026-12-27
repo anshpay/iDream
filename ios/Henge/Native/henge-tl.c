@@ -264,11 +264,14 @@ static int guest_setlinebuf(FILE *fp) {
 /* Isolated per-run guest environment table so CI jobs never mutate host environ (POSIX UB on multi-threaded iOS). */
 static pthread_mutex_t g_ci_env_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_ci_env_active = 0;
+static char *g_ci_env_empty[1] = {NULL};
 static char **g_ci_env_items = NULL;
+static char **g_ci_env_ptr = g_ci_env_empty;
 static size_t g_ci_env_count = 0;
 static size_t g_ci_env_cap = 0;
 
 static void ci_env_clear_locked(void) {
+    g_ci_env_ptr = g_ci_env_empty;
     for (size_t i = 0; i < g_ci_env_count; i++) free(g_ci_env_items[i]);
     free(g_ci_env_items);
     g_ci_env_items = NULL;
@@ -308,6 +311,7 @@ static int ci_env_set_locked(const char *name, const char *value, int overwrite)
     memcpy(entry + nlen + 1, value ? value : "", vlen + 1);
     g_ci_env_items[g_ci_env_count++] = entry;
     g_ci_env_items[g_ci_env_count] = NULL;
+    g_ci_env_ptr = g_ci_env_items;
     return 0;
 }
 
@@ -378,6 +382,16 @@ static void *shim_lookup(const char *install_name, const char *symbol) {
     if (!strcmp(symbol, "_setbuf")) return (void *)guest_setbuf;
     if (!strcmp(symbol, "_setbuffer")) return (void *)guest_setbuffer;
     if (!strcmp(symbol, "_setlinebuf")) return (void *)guest_setlinebuf;
+    return NULL;
+}
+
+static void *ci_shim_lookup(const char *install_name, const char *symbol) {
+    if (install_name && install_name[0] != '\0' &&
+        !strstr(install_name, "libSystem") &&
+        strncmp(install_name, "/usr/lib/system/", 16) != 0) return NULL;
+    void *base = shim_lookup(install_name, symbol);
+    if (base) return base;
+    if (!strcmp(symbol, "_environ")) return (void *)&g_ci_env_ptr;
     if (!strcmp(symbol, "_getenv")) return (void *)guest_getenv;
     if (!strcmp(symbol, "_setenv")) return (void *)guest_setenv;
     if (!strcmp(symbol, "_unsetenv")) return (void *)guest_unsetenv;
@@ -570,7 +584,7 @@ int henge_tl_run_ci(const char *path,
         memset(&g_ci_host, 0, sizeof g_ci_host);
         tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
         g_ci_host.map_install_name = tl_ios_map_install_name;
-        g_ci_host.shim_lookup = shim_lookup;
+        g_ci_host.shim_lookup = ci_shim_lookup;
         g_ci_host.log = ci_log_line;
         g_ci_host.processes_as_threads = 1;
         g_ci_host.no_processes = 1;
