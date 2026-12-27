@@ -2831,7 +2831,8 @@ static void keep_own_categories(TlImage *im) {
 }
 
 static void rollback_batch(TlImage **batch, int n) {
-    for (int i = n - 1; i >= 0; i--) detach_and_release_image(batch[i]);
+    /* Detach parents before dependencies so image_is_referenced() allows freeing rolled-back deps too. */
+    for (int i = 0; i < n; i++) detach_and_release_image(batch[i]);
 }
 
 /* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
