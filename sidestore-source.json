@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.14",
+          "buildVersion": "312",
+          "date": "2026-12-27T19:15:00Z",
+          "localizedDescription": "C2 Round 4 production hardening: main-thread detach refusal (_pthread_detach -> EPERM) and checked pthread_join result, confirmed Mach dead-port verification before slot reclamation, checked setup rollback with bounded pipe drainer cleanup, full ns=0 dirty-image reset with snapshot validation before every CI job, active-graph-scoped rt_dlsym, recursive dependency freshness validation in load_one/tl_image_is_cached, cross-user mutable upload-through-execution lock, legacy cache key pruning, and fail-closed ipad-ci-up.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.14/iDream-v0.0.14-build312.ipa",
+          "size": 17286989,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.13",
           "buildVersion": "310",
           "date": "2026-12-27T18:54:00Z",
