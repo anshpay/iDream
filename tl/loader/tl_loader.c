@@ -115,6 +115,7 @@ static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
 static TlImage *g_active_dlopen[128]; /* ns == 0 libraries dynamically opened during the current run */
 static int g_nactive_dlopen;
+static TlImage *g_active_exec; /* currently executing ns == 0 main image */
 static TlImage *g_pending[512];
 static int g_npending;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2774,7 +2775,18 @@ static void run_initializers(TlImage *im) {
 
 /* ---- loading ---- */
 
+static void record_active_dlopen_locked(TlImage *im) {
+    if (!im || im->ns != 0) return;
+    for (int i = 0; i < g_nactive_dlopen; i++) {
+        if (g_active_dlopen[i] == im) return;
+    }
+    if (g_nactive_dlopen < (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
+        g_active_dlopen[g_nactive_dlopen++] = im;
+    }
+}
+
 static int image_is_pinned_active(const TlImage *target) {
+    if (target && target == g_active_exec) return 1;
     for (int i = 0; i < g_nactive_dlopen; i++)
         if (g_active_dlopen[i] == target) return 1;
     return 0;
@@ -2965,7 +2977,10 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     pthread_mutex_lock(&g_lock);
     g_npending = 0;
     g_loading_ns = ns;
-    if (allow_defer && ns == 0) g_nactive_dlopen = 0;
+    if (allow_defer && ns == 0) {
+        g_nactive_dlopen = 0;
+        g_active_exec = NULL;
+    }
     char real[PATH_MAX];
     if (!realpath(path, real)) {
         set_err(err, errlen, "cannot find %s", path);
@@ -3068,8 +3083,14 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
         }
     }
     if (!allow_defer && ns == 0) {
-        if (exe) exe->dlopened = 1;
-        for (int i = 0; i < n; i++) batch[i]->dlopened = 1;
+        if (exe) {
+            exe->dlopened = 1;
+            record_active_dlopen_locked(exe);
+        }
+        for (int i = 0; i < n; i++) {
+            batch[i]->dlopened = 1;
+            record_active_dlopen_locked(batch[i]);
+        }
     }
     int defer = allow_defer && g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
@@ -3305,6 +3326,7 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
         g_ns_main[0] = exe;
         pthread_mutex_lock(&g_lock);
         g_nactive_dlopen = 0;
+        g_active_exec = exe;
         pthread_mutex_unlock(&g_lock);
     }
     exe->dirty = 1;
@@ -3391,18 +3413,6 @@ static int is_system_path(const char *p) {
     return !strncmp(p, "/usr/lib/", 9) || !strncmp(p, "/System/", 8);
 }
 
-static void record_active_dlopen(TlImage *im) {
-    if (!im || im->ns != 0) return;
-    pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nactive_dlopen; i++) {
-        if (g_active_dlopen[i] == im) { pthread_mutex_unlock(&g_lock); return; }
-    }
-    if (g_nactive_dlopen < (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
-        g_active_dlopen[g_nactive_dlopen++] = im;
-    }
-    pthread_mutex_unlock(&g_lock);
-}
-
 static void *rt_dlopen(const char *path, int mode) {
     int ns = ns_of(__builtin_return_address(0));
     TlImage *exe = main_of(ns);
@@ -3426,7 +3436,6 @@ static void *rt_dlopen(const char *path, int mode) {
             char err[1024] = "";
             TlImage *im = load_library_in(path, ns, err, sizeof err);
             if (!im) { rt_set_dlerror("%s", err); tl_log("dlopen %s: %s", path, err); return NULL; }
-            record_active_dlopen(im);
             if (g_host->verbose || cp_trace) tl_log("dlopen %s: loaded here (namespace %d)", path, ns);
             return im;
         }
@@ -3439,7 +3448,6 @@ static void *rt_dlopen(const char *path, int mode) {
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: beside %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);
                 if (!im) rt_set_dlerror("%s", err);
-                else record_active_dlopen(im);
                 return im;
             }
             snprintf(beside, sizeof beside, "%s/../Frameworks/%s", exe->dir, path);
@@ -3448,7 +3456,6 @@ static void *rt_dlopen(const char *path, int mode) {
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: fw %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);
                 if (!im) rt_set_dlerror("%s", err);
-                else record_active_dlopen(im);
                 return im;
             }
         }
