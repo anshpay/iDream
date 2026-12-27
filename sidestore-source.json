@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.19",
+          "buildVersion": "322",
+          "date": "2026-12-27T21:05:43Z",
+          "localizedDescription": "iDream v0.0.19 (build 322): monotonic image_id, unbounded TlVisitSet, absent weak dylib freshness, write-ahead mutable fence, and HTTP 503 wedged drain.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.19/iDream-v0.0.19-build322.ipa",
+          "size": 17293283,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.18",
           "buildVersion": "320",
           "date": "2026-12-27T20:39:24Z",
