@@ -211,7 +211,7 @@ static void guest_exit(int code) {
 
 static void *shim_lookup(const char *install_name, const char *symbol) {
     if (!strstr(install_name, "libSystem")) return NULL;
-    if (!strcmp(symbol, "_exit") || !strcmp(symbol, "__exit") || !strcmp(symbol, "__Exit")) return (void *)guest_exit;
+    if (!strcmp(symbol, "_exit") || !strcmp(symbol, "__exit") || !strcmp(symbol, "__Exit") || !strcmp(symbol, "_quick_exit")) return (void *)guest_exit;
     return NULL;
 }
 
@@ -295,6 +295,7 @@ static pthread_mutex_t g_ci_mu = PTHREAD_MUTEX_INITIALIZER;
 static TlHost g_ci_host;
 static int g_ci_host_init = 0;
 static _Atomic int g_ci_jobs_run = 0;
+static _Atomic int g_ci_in_flight = 0;
 
 size_t henge_tl_ci_jit_used(void) {
     pthread_mutex_lock(&g_ci_mu);
@@ -307,10 +308,15 @@ size_t henge_tl_ci_jit_total(void) {
     pthread_mutex_lock(&g_ci_mu);
     size_t s = g_ci_host_init ? g_ci_host.size : 0;
     pthread_mutex_unlock(&g_ci_mu);
+    if (!s) {
+        HengeDualMapping *jit = henge_ios_jit_get_mapping();
+        if (jit) s = jit->size;
+    }
     return s;
 }
 
 int henge_tl_ci_jobs_run(void) { return atomic_load(&g_ci_jobs_run); }
+int henge_tl_ci_in_flight(void) { return atomic_load(&g_ci_in_flight); }
 
 typedef struct CiRunArgs {
     TlImage *exe;
@@ -330,6 +336,7 @@ int henge_tl_run_ci(const char *path,
                     int argc, const char *const *argv,
                     int envc, const char *const *envp,
                     const char *cwd,
+                    const char *in_path,
                     const char *out_path,
                     char *err, size_t errlen) {
     int vm = henge_vm_state();
@@ -343,6 +350,7 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
     pthread_mutex_lock(&g_ci_mu);
+    atomic_store(&g_ci_in_flight, 1);
     if (!g_ci_host_init) {
         memset(&g_ci_host, 0, sizeof g_ci_host);
         tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
@@ -355,11 +363,19 @@ int henge_tl_run_ci(const char *path,
         g_ci_host_init = 1;
         atomic_store(&henge_tl_ran, 1);
     }
+    if (g_ci_host.size > (4u << 20) && g_ci_host.used > g_ci_host.size - (4u << 20)) {
+        snprintf(err, errlen, "JIT arena nearly exhausted (%zu/%zu MiB); relaunch iDream to reset.",
+                 g_ci_host.used >> 20, g_ci_host.size >> 20);
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
     fprintf(stderr, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
             path, g_ci_host.used >> 20, g_ci_host.size >> 20);
     TlImage *exe = tl_load(&g_ci_host, path, err, errlen);
     if (!exe) {
         fprintf(stderr, "henge: ci: load failed: %s\n", err);
+        atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
@@ -396,9 +412,11 @@ int henge_tl_run_ci(const char *path,
         if (getcwd(prev_cwd, sizeof prev_cwd) != NULL && chdir(cwd) == 0) changed_cwd = 1;
     }
 
+    int in_fd = open((in_path && *in_path) ? in_path : "/dev/null", O_RDONLY);
     int out = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     fflush(NULL);
-    int saved1 = dup(1), saved2 = dup(2);
+    int saved0 = dup(0), saved1 = dup(1), saved2 = dup(2);
+    if (in_fd >= 0) dup2(in_fd, 0);
     if (out >= 0) dup2(out, 1), dup2(out, 2);
     atomic_store(&exit_code, -1);
     CiRunArgs a = {exe, ac, av, ev};
@@ -410,8 +428,10 @@ int henge_tl_run_ci(const char *path,
     pthread_attr_destroy(&attr);
     if (started) pthread_join(t, NULL);
     fflush(NULL);
+    if (saved0 >= 0) dup2(saved0, 0), close(saved0);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
+    if (in_fd >= 0) close(in_fd);
     if (out >= 0) close(out);
     if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
     free(av);
@@ -420,6 +440,7 @@ int henge_tl_run_ci(const char *path,
     if (!started) snprintf(err, errlen, "No thread for the program.");
     atomic_fetch_add(&g_ci_jobs_run, 1);
     fprintf(stderr, "henge: ci: %s returned %d\n", path, code);
+    atomic_store(&g_ci_in_flight, 0);
     pthread_mutex_unlock(&g_ci_mu);
     return code;
 }

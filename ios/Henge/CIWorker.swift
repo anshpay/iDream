@@ -10,6 +10,9 @@ final class CIWorker {
 
     private let queue = DispatchQueue(label: "com.henge.ci-worker", qos: .userInitiated)
     private let execQueue = DispatchQueue(label: "com.henge.ci-exec", qos: .userInitiated)
+    private let startTime = CFAbsoluteTimeGetCurrent()
+    private static let maxRequestBytes = 8 * 1024 * 1024
+    private static let maxOutputBytes = 4 * 1024 * 1024
     private var listener: NWListener?
     private var started = false
 
@@ -57,6 +60,10 @@ final class CIWorker {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
                 guard let self else { conn.cancel(); return }
                 if let data, !data.isEmpty { buffer.append(data) }
+                if buffer.count > Self.maxRequestBytes {
+                    self.sendJSON(413, ["ok": false, "error": "Request too large"], on: conn)
+                    return
+                }
                 if let req = self.parseHTTP(buffer) {
                     self.dispatch(req, on: conn)
                     return
@@ -124,20 +131,30 @@ final class CIWorker {
     }
 
     private func dispatch(_ req: HTTPRequest, on conn: NWConnection) {
-        if req.method == "GET" && req.path == "/health" {
+        let route = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
+        if req.method == "GET" && route == "/health" {
+            let jitUsed = Int(henge_tl_ci_jit_used())
+            let jitTotal = Int(henge_tl_ci_jit_total())
+            let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+            let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? ""
             let payload: [String: Any] = [
                 "ok": true,
                 "device": HengeLog.deviceModel,
+                "version": version,
+                "build": build,
+                "uptime_sec": Int(CFAbsoluteTimeGetCurrent() - startTime),
                 "jit_ready": JITBootstrap.ready,
-                "jit_used_bytes": Int(henge_tl_ci_jit_used()),
-                "jit_total_bytes": Int(henge_tl_ci_jit_total()),
+                "jit_used_bytes": jitUsed,
+                "jit_total_bytes": jitTotal,
+                "jit_remaining_bytes": max(0, jitTotal - jitUsed),
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
+                "in_flight": henge_tl_ci_in_flight() != 0,
                 "documents": docsURL.path
             ]
             sendJSON(200, payload, on: conn)
             return
         }
-        if req.method == "POST" && req.path == "/run" {
+        if req.method == "POST" && route == "/run" {
             guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
                   let rawPath = json["path"] as? String, !rawPath.isEmpty else {
                 sendJSON(400, ["ok": false, "error": "Missing 'path' in JSON body"], on: conn)
@@ -148,10 +165,26 @@ final class CIWorker {
             let envMap = (json["env"] as? [String: String]) ?? [:]
             let rawCwd = json["cwd"] as? String
             let cwdPath = rawCwd.map(resolveDocPath) ?? docsURL.appendingPathComponent("CI", isDirectory: true).path
+            let stdinStr = json["stdin"] as? String
+            let rawStdinPath = json["stdin_path"] as? String
 
             execQueue.async {
                 try? FileManager.default.createDirectory(atPath: cwdPath, withIntermediateDirectories: true)
                 let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-out-\(UUID().uuidString).txt")
+                var tempInURL: URL? = nil
+                var resolvedInPath: String = ""
+                if let rawStdinPath, !rawStdinPath.isEmpty {
+                    resolvedInPath = self.resolveDocPath(rawStdinPath)
+                } else if let stdinStr {
+                    let inURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-in-\(UUID().uuidString).txt")
+                    try? Data(stdinStr.utf8).write(to: inURL)
+                    tempInURL = inURL
+                    resolvedInPath = inURL.path
+                }
+                defer {
+                    try? FileManager.default.removeItem(at: outURL)
+                    if let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
+                }
                 let argvStrings = [binPath] + extraArgs
                 let envStrings = envMap.map { "\($0.key)=\($0.value)" }
 
@@ -173,24 +206,34 @@ final class CIWorker {
                             Int32(argvStrings.count), avPtr,
                             Int32(envStrings.count), evPtr,
                             cwdPath,
+                            resolvedInPath.isEmpty ? nil : resolvedInPath,
                             outURL.path,
                             &errBuf, errBuf.count
                         )
                     }
                 }
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                let outText = (try? String(contentsOf: outURL, encoding: .utf8)) ?? ""
-                try? FileManager.default.removeItem(at: outURL)
+                let rawData = (try? Data(contentsOf: outURL)) ?? Data()
+                let totalBytes = rawData.count
+                let truncated = totalBytes > Self.maxOutputBytes
+                let slice = truncated ? rawData.prefix(Self.maxOutputBytes) : rawData
+                let outText = String(decoding: slice, as: UTF8.self)
                 let errText = String(cString: errBuf)
+                let jitUsed = Int(henge_tl_ci_jit_used())
+                let jitTotal = Int(henge_tl_ci_jit_total())
 
                 self.sendJSON(200, [
                     "ok": rc >= 0 && errText.isEmpty,
                     "exit_code": Int(rc),
                     "duration_ms": (elapsedMs * 100.0).rounded() / 100.0,
                     "output": outText,
+                    "output_bytes": totalBytes,
+                    "truncated": truncated,
                     "error": errText,
-                    "jit_used_bytes": Int(henge_tl_ci_jit_used()),
-                    "jit_total_bytes": Int(henge_tl_ci_jit_total())
+                    "jobs_run": Int(henge_tl_ci_jobs_run()),
+                    "jit_used_bytes": jitUsed,
+                    "jit_total_bytes": jitTotal,
+                    "jit_remaining_bytes": max(0, jitTotal - jitUsed)
                 ], on: conn)
             }
             return

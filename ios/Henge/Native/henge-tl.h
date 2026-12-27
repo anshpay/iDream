@@ -39,11 +39,13 @@ int henge_tl_run_ci(const char *path,
                     int argc, const char *const *argv,
                     int envc, const char *const *envp,
                     const char *cwd,
+                    const char *in_path,
                     const char *out_path,
                     char *err, size_t errlen);
 size_t henge_tl_ci_jit_used(void);
 size_t henge_tl_ci_jit_total(void);
 int henge_tl_ci_jobs_run(void);
+int henge_tl_ci_in_flight(void);
 /* A Mac app ran in this launch: no Mac can start, and no other program run, until Henge is opened again. */
 int henge_tl_used(void);
 int henge_tl_ran_program(void);

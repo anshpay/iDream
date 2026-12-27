@@ -71,6 +71,7 @@ struct TlImage {
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
     int ns;          /* the "process" it belongs to: 0 the program, 1.. what it started (processes as threads) */
+    time_t file_mtime;
     TlImage *next;
 };
 
@@ -99,6 +100,7 @@ typedef struct TlProc {
 static TlProc *g_procs[TL_MAX_NS];
 static int g_main_argc; /* the program's own arguments (not its host's), once its main runs */
 static char **g_main_argv;
+static char **g_main_envp;
 static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2681,8 +2683,11 @@ static TlImage *g_pending[512];
 static int g_npending;
 
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
+    struct stat st;
+    int have_st = (stat(path, &st) == 0);
     for (TlImage *im = g_images; im; im = im->next)
-        if (!strcmp(im->path, path) && im->ns == g_loading_ns) return im;
+        if (!strcmp(im->path, path) && im->ns == g_loading_ns &&
+            (!have_st || (im->file_mtime == st.st_mtime && im->maplen == (size_t)st.st_size))) return im;
     TlImage *im = calloc(1, sizeof *im);
     im->ns = g_loading_ns;
     im->path = strdup(path);
@@ -2690,8 +2695,8 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
     im->fd = open(path, O_RDONLY);
-    struct stat st;
     if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
+    im->file_mtime = st.st_mtime;
     im->maplen = (size_t)st.st_size;
     im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
     if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); return NULL; }
@@ -2813,7 +2818,13 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     if (ne) memcpy(v + argc + 1, env, (size_t)ne * sizeof *v);
     char *exe_path = NULL;
     if (asprintf(&exe_path, "executable_path=%s", exe->path) > 0) v[argc + ne + 2] = exe_path;
-    if (exe->ns == 0 && !g_main_argv) g_main_argc = argc, g_main_argv = (char **)v; /* _NSGetArgv's answer */
+    if (exe->ns == 0) {
+        g_main_argc = argc;
+        g_main_argv = (char **)v;
+        g_main_envp = (char **)(v + argc + 1);
+        g_main = exe;
+        g_ns_main[0] = exe;
+    }
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     return entry(argc, v, v + argc + 1, v + argc + ne + 2);
 }
@@ -3369,7 +3380,7 @@ static char ***rt__NSGetArgv(void) {
 static char ***rt__NSGetEnviron(void) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
-    return p ? &p->envp : _NSGetEnviron();
+    return p ? &p->envp : g_main_envp ? &g_main_envp : _NSGetEnviron();
 }
 
 /* Seatbelt: a program sandboxing "itself" here would sandbox the whole app (and Henge); iOS apps are sandboxed
@@ -3545,7 +3556,13 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
 static void rt_exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) exit(code);
+    if (!p) {
+        if (g_host && g_host->shim_lookup) {
+            void (*fn)(int) = (void (*)(int))g_host->shim_lookup("/usr/lib/libSystem.B.dylib", "_exit");
+            if (fn) { fn(code); return; }
+        }
+        exit(code);
+    }
     tl_log("process %d called exit(%d)", ns, code);
     fflush(NULL);
     proc_finish(p, code & 0xFF);
@@ -3554,7 +3571,13 @@ static void rt_exit(int code) {
 static void rt__exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) _exit(code);
+    if (!p) {
+        if (g_host && g_host->shim_lookup) {
+            void (*fn)(int) = (void (*)(int))g_host->shim_lookup("/usr/lib/libSystem.B.dylib", "__exit");
+            if (fn) { fn(code); return; }
+        }
+        _exit(code);
+    }
     proc_finish(p, code & 0xFF);
     pthread_exit(NULL);
 }
