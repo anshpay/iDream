@@ -39,6 +39,7 @@ final class CIWorker: ObservableObject {
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var totalBufferedBytes: Int = 0
     private var queuedJobs: Int = 0
+    private var activeJobs: Int = 0
     private var authToken: String = ""
     private var cacheEpoch: String = ""
 
@@ -598,7 +599,7 @@ final class CIWorker: ObservableObject {
                 "jit_remaining_bytes": jitRemaining,
                 "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes,
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
-                "in_flight": henge_tl_ci_in_flight() != 0,
+                "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "queued_jobs": queuedJobs,
                 "active_connections": activeConnections.count
             ]
@@ -708,10 +709,18 @@ final class CIWorker: ObservableObject {
                 self.queue.sync {
                     self.queuedJobs = max(0, self.queuedJobs - 1)
                     stillValid = (self.runGeneration == generation && self.shouldRun)
+                    if stillValid {
+                        self.activeJobs += 1
+                    }
                 }
                 guard stillValid else {
                     self.sendJSON(503, ["ok": false, "error": "CI worker stopped before job started"], on: conn, connID: connID)
                     return
+                }
+                defer {
+                    self.queue.sync {
+                        self.activeJobs = max(0, self.activeJobs - 1)
+                    }
                 }
                 do {
                     try FileManager.default.createDirectory(atPath: cwdPath, withIntermediateDirectories: true)
