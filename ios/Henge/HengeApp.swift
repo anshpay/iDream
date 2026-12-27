@@ -79,6 +79,7 @@ struct RootView: View {
             ExternalInstallStorage.shared.cleanupEmptyStagingIfUnused()
             Task { await moreRam.autoUnlockOnLaunchIfNeeded() }
             jit.enableAtLaunchIfAsked()
+            CIWorker.shared.start()
             // StikDebug can launch Henge before it attaches. A task also runs
             // on the first appearance, when there may be no phase change.
             for _ in 0..<100 {

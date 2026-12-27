@@ -290,6 +290,140 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     return code;
 }
 
+/* ---- multi-run CI worker execution (persistent JIT bump arena) ---- */
+static pthread_mutex_t g_ci_mu = PTHREAD_MUTEX_INITIALIZER;
+static TlHost g_ci_host;
+static int g_ci_host_init = 0;
+static _Atomic int g_ci_jobs_run = 0;
+
+size_t henge_tl_ci_jit_used(void) {
+    pthread_mutex_lock(&g_ci_mu);
+    size_t u = g_ci_host_init ? g_ci_host.used : 0;
+    pthread_mutex_unlock(&g_ci_mu);
+    return u;
+}
+
+size_t henge_tl_ci_jit_total(void) {
+    pthread_mutex_lock(&g_ci_mu);
+    size_t s = g_ci_host_init ? g_ci_host.size : 0;
+    pthread_mutex_unlock(&g_ci_mu);
+    return s;
+}
+
+int henge_tl_ci_jobs_run(void) { return atomic_load(&g_ci_jobs_run); }
+
+typedef struct CiRunArgs {
+    TlImage *exe;
+    int argc;
+    const char *const *argv;
+    const char *const *envp;
+} CiRunArgs;
+
+static void *ci_run_thread(void *opaque) {
+    CiRunArgs *a = opaque;
+    atomic_store(&exit_code, tl_run_main(a->exe, a->argc, a->argv, a->envp));
+    fflush(NULL);
+    return NULL;
+}
+
+int henge_tl_run_ci(const char *path,
+                    int argc, const char *const *argv,
+                    int envc, const char *const *envp,
+                    const char *cwd,
+                    const char *out_path,
+                    char *err, size_t errlen) {
+    int vm = henge_vm_state();
+    if (vm == 1 || vm == 3 || vm == 4) {
+        snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once.");
+        return -1;
+    }
+    HengeDualMapping *jit = henge_ios_jit_get_mapping();
+    if (!jit || !jit->rw_addr || !jit->rx_addr) {
+        snprintf(err, errlen, "Turn on JIT first.");
+        return -1;
+    }
+    pthread_mutex_lock(&g_ci_mu);
+    if (!g_ci_host_init) {
+        memset(&g_ci_host, 0, sizeof g_ci_host);
+        tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
+        g_ci_host.map_install_name = tl_ios_map_install_name;
+        g_ci_host.shim_lookup = shim_lookup;
+        g_ci_host.log = log_line;
+        g_ci_host.processes_as_threads = 1;
+        g_ci_host.soft_missing = 1;
+        g_ci_host.case_insensitive_fs = 1;
+        g_ci_host_init = 1;
+        atomic_store(&henge_tl_ran, 1);
+    }
+    fprintf(stderr, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
+            path, g_ci_host.used >> 20, g_ci_host.size >> 20);
+    TlImage *exe = tl_load(&g_ci_host, path, err, errlen);
+    if (!exe) {
+        fprintf(stderr, "henge: ci: load failed: %s\n", err);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+    fprintf(stderr, "henge: ci: loaded at %p, %zu bytes, %d missing symbols\n",
+            tl_image_base(exe), tl_image_size(exe), tl_missing_count());
+
+    int ac = argc > 0 ? argc : 1;
+    const char **av = calloc((size_t)ac + 1, sizeof(char *));
+    if (argc > 0 && argv) {
+        for (int i = 0; i < argc; i++) av[i] = argv[i];
+    } else {
+        av[0] = path;
+    }
+    char home_buf[1100];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(home_buf, sizeof home_buf, "HOME=%s", tmp && *tmp ? tmp : "/tmp");
+    const char **ev = calloc((size_t)(envc > 0 ? envc : 0) + 2, sizeof(char *));
+    int ei = 0;
+    int has_home = 0;
+    if (envc > 0 && envp) {
+        for (int i = 0; i < envc; i++) {
+            if (envp[i]) {
+                if (strncmp(envp[i], "HOME=", 5) == 0) has_home = 1;
+                ev[ei++] = envp[i];
+            }
+        }
+    }
+    if (!has_home) ev[ei++] = home_buf;
+    ev[ei] = NULL;
+
+    char prev_cwd[1024] = "";
+    int changed_cwd = 0;
+    if (cwd && *cwd) {
+        if (getcwd(prev_cwd, sizeof prev_cwd) != NULL && chdir(cwd) == 0) changed_cwd = 1;
+    }
+
+    int out = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    fflush(NULL);
+    int saved1 = dup(1), saved2 = dup(2);
+    if (out >= 0) dup2(out, 1), dup2(out, 2);
+    atomic_store(&exit_code, -1);
+    CiRunArgs a = {exe, ac, av, ev};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    pthread_t t;
+    int started = pthread_create(&t, &attr, ci_run_thread, &a) == 0;
+    pthread_attr_destroy(&attr);
+    if (started) pthread_join(t, NULL);
+    fflush(NULL);
+    if (saved1 >= 0) dup2(saved1, 1), close(saved1);
+    if (saved2 >= 0) dup2(saved2, 2), close(saved2);
+    if (out >= 0) close(out);
+    if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
+    free(av);
+    free(ev);
+    int code = started ? atomic_load(&exit_code) : -1;
+    if (!started) snprintf(err, errlen, "No thread for the program.");
+    atomic_fetch_add(&g_ci_jobs_run, 1);
+    fprintf(stderr, "henge: ci: %s returned %d\n", path, code);
+    pthread_mutex_unlock(&g_ci_mu);
+    return code;
+}
+
 
 /* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256) ---- */
 #include <errno.h>

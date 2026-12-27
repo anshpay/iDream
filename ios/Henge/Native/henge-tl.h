@@ -33,6 +33,17 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
    end of the JIT region and remaps part of it). Returns main's result (or the code it passed to exit), or -1 with a
    reason in err if it could not be loaded. Blocks until it returns. */
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen);
+/* Multi-run CI execution: runs an arm64 macOS Mach-O executable with custom argv/envp/cwd inside a persistent
+   bump-allocated JIT arena (processes_as_threads enabled), capturing stdout+stderr into out_path. */
+int henge_tl_run_ci(const char *path,
+                    int argc, const char *const *argv,
+                    int envc, const char *const *envp,
+                    const char *cwd,
+                    const char *out_path,
+                    char *err, size_t errlen);
+size_t henge_tl_ci_jit_used(void);
+size_t henge_tl_ci_jit_total(void);
+int henge_tl_ci_jobs_run(void);
 /* A Mac app ran in this launch: no Mac can start, and no other program run, until Henge is opened again. */
 int henge_tl_used(void);
 int henge_tl_ran_program(void);
