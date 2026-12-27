@@ -66,8 +66,10 @@ typedef struct TlHost {
     int case_insensitive_fs;
     /* Snapshot writable segments after fixup so tl_reset_image() can re-run cached images cleanly. */
     int snapshot_data;
-    /* Defer run_initializers() from tl_load()/tl_reset_image() into tl_run_main() on the guest thread. */
+    /* Defer run_initializers() from top-level tl_load()/tl_reset_image() into tl_run_main() on the guest thread. */
     int defer_init;
+    /* Optional per-run environ pointer for ns == 0 (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
+    char ***(*environ_ptr)(void);
 } TlHost;
 
 /* A region shaped like iOS's (an RX mapping plus an RW alias of the same
@@ -111,6 +113,8 @@ TlImage *tl_load_library(const char *path, char *err, size_t errlen);
 int tl_binding_links_appkit_classes(void);
 /* The namespace of the code at addr (0: the program, or not loaded here). */
 int tl_ns_of_address(const void *addr);
+/* The environment vector of a child namespace (ns > 0), or NULL. */
+char **tl_ns_envp(int ns);
 /* The guest image holding addr, or NULL. */
 TlImage *tl_image_containing(const void *addr);
 

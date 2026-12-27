@@ -302,6 +302,7 @@ static int ci_env_set_locked(const char *name, const char *value, int overwrite)
         if (!ni) { errno = ENOMEM; return -1; }
         g_ci_env_items = ni;
         g_ci_env_cap = ncap;
+        g_ci_env_ptr = ni;
     }
     size_t vlen = strlen(value ? value : "");
     char *entry = malloc(nlen + 1 + vlen + 1);
@@ -315,8 +316,21 @@ static int ci_env_set_locked(const char *name, const char *value, int overwrite)
     return 0;
 }
 
+static char ***ci_environ_ptr(void) {
+    return atomic_load(&g_ci_env_active) ? &g_ci_env_ptr : NULL;
+}
+
 static char *guest_getenv(const char *name) {
     if (!name || !*name) return NULL;
+    int ns = tl_ns_of_address(__builtin_return_address(0));
+    if (ns > 0) {
+        char **ep = tl_ns_envp(ns);
+        size_t nlen = strlen(name);
+        for (size_t i = 0; ep && ep[i]; i++) {
+            if (strncmp(ep[i], name, nlen) == 0 && ep[i][nlen] == '=') return ep[i] + nlen + 1;
+        }
+        return NULL;
+    }
     if (!atomic_load(&g_ci_env_active)) return getenv(name);
     size_t nlen = strlen(name);
     char *res = NULL;
@@ -332,6 +346,7 @@ static char *guest_getenv(const char *name) {
 }
 
 static int guest_setenv(const char *name, const char *value, int overwrite) {
+    if (tl_ns_of_address(__builtin_return_address(0)) > 0) return 0;
     if (!atomic_load(&g_ci_env_active)) return setenv(name, value, overwrite);
     pthread_mutex_lock(&g_ci_env_mu);
     int r = ci_env_set_locked(name, value, overwrite);
@@ -341,6 +356,7 @@ static int guest_setenv(const char *name, const char *value, int overwrite) {
 
 static int guest_unsetenv(const char *name) {
     if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    if (tl_ns_of_address(__builtin_return_address(0)) > 0) return 0;
     if (!atomic_load(&g_ci_env_active)) return unsetenv(name);
     size_t nlen = strlen(name);
     pthread_mutex_lock(&g_ci_env_mu);
@@ -358,6 +374,7 @@ static int guest_unsetenv(const char *name) {
 
 static int guest_putenv(char *string) {
     if (!string) { errno = EINVAL; return -1; }
+    if (tl_ns_of_address(__builtin_return_address(0)) > 0) return 0;
     if (!atomic_load(&g_ci_env_active)) return putenv(string);
     const char *eq = strchr(string, '=');
     if (!eq) return guest_unsetenv(string);
@@ -593,6 +610,7 @@ int henge_tl_run_ci(const char *path,
         g_ci_host.case_insensitive_fs = 1;
         g_ci_host.snapshot_data = 1;
         g_ci_host.defer_init = 1;
+        g_ci_host.environ_ptr = ci_environ_ptr;
         g_ci_host_init = 1;
         atomic_store(&g_ci_jit_total, g_ci_host.size);
         atomic_store(&henge_tl_ran, 1);

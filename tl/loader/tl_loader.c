@@ -2653,11 +2653,12 @@ extern char ***_NSGetEnviron(void);
 extern char **_NSGetProgname(void);
 
 static void run_initializers(TlImage *im) {
-    if (im->initialized || im->visiting) return;
+    if (!im || im->visiting) return;
     im->visiting = 1;
     for (int i = 0; i < im->ndeps; i++)
         if (im->deps[i].tl) run_initializers(im->deps[i].tl);
     im->visiting = 0;
+    if (im->initialized) return;
     im->initialized = 1;
     if (has_objc(im)) {
         void (*load)(const char *, const void *) = dlsym(RTLD_DEFAULT, "_objc_load_image");
@@ -2695,6 +2696,15 @@ static void run_initializers(TlImage *im) {
 static TlImage *g_pending[512];
 static int g_npending;
 
+static int image_is_referenced(TlImage *target) {
+    for (TlImage *im = g_images; im; im = im->next) {
+        if (im == target) continue;
+        for (int i = 0; i < im->ndeps; i++)
+            if (im->deps[i].tl == target) return 1;
+    }
+    return 0;
+}
+
 static void detach_and_release_image(TlImage *old) {
     if (!old) return;
     if (g_main == old) g_main = NULL;
@@ -2712,6 +2722,8 @@ static void detach_and_release_image(TlImage *old) {
             break;
         }
     }
+    /* If another live image still points to old via deps[].tl, leave old detached in memory to prevent UAF. */
+    if (image_is_referenced(old)) return;
     for (int i = 0; i < g_ntlv; i++) {
         if (g_tlv_images[i] == old) {
             pthread_key_delete(old->tlv_key);
@@ -2818,8 +2830,12 @@ static void keep_own_categories(TlImage *im) {
         }
 }
 
+static void rollback_batch(TlImage **batch, int n) {
+    for (int i = n - 1; i >= 0; i--) detach_and_release_image(batch[i]);
+}
+
 /* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
-static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen) {
+static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
     pthread_mutex_lock(&g_lock);
     g_npending = 0;
     g_loading_ns = ns;
@@ -2830,12 +2846,21 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
         return NULL;
     }
     TlImage *exe = load_one(real, err, errlen);
-    if (!exe) { pthread_mutex_unlock(&g_lock); return NULL; }
     int n = g_npending;
     TlImage *batch[512];
-    memcpy(batch, g_pending, n * sizeof *batch);
-    for (int i = 0; i < n; i++)
-        if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) { pthread_mutex_unlock(&g_lock); return NULL; }
+    memcpy(batch, g_pending, (size_t)n * sizeof *batch);
+    if (!exe) {
+        rollback_batch(batch, n);
+        pthread_mutex_unlock(&g_lock);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
+            rollback_batch(batch, n);
+            pthread_mutex_unlock(&g_lock);
+            return NULL;
+        }
+    }
     register_unwinder();
     for (int i = 0; i < n; i++) {
         chromium_fixups(batch[i]);
@@ -2854,7 +2879,12 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
         if (has_objc(batch[i])) mhs[nobjc] = (const void *)batch[i]->base, paths[nobjc++] = batch[i]->path;
     if (nobjc) {
         void (*map)(unsigned, const char *const *, const struct mach_header *const *) = dlsym(RTLD_DEFAULT, "_objc_map_images");
-        if (!map) { set_err(err, errlen, "this host's Objective-C runtime cannot take images (needs iOS 16 or macOS 13)"); pthread_mutex_unlock(&g_lock); return NULL; }
+        if (!map) {
+            rollback_batch(batch, n);
+            set_err(err, errlen, "this host's Objective-C runtime cannot take images (needs iOS 16 or macOS 13)");
+            pthread_mutex_unlock(&g_lock);
+            return NULL;
+        }
         map((unsigned)nobjc, paths, mhs);
     }
     if (g_host->snapshot_data) {
@@ -2890,7 +2920,7 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
             }
         }
     }
-    int defer = g_host->defer_init;
+    int defer = allow_defer && g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
     if (!defer) run_initializers(exe);
     return exe;
@@ -2928,17 +2958,17 @@ int tl_reset_image(TlImage *im) {
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
     g_host = host;
-    return load_and_link(path, 0, err, errlen);
+    return load_and_link(path, 0, 1, err, errlen);
 }
 
 TlImage *tl_load_library(const char *path, char *err, size_t errlen) {
     if (!g_host) { set_err(err, errlen, "nothing loaded yet"); return NULL; }
-    return load_and_link(path, 0, err, errlen);
+    return load_and_link(path, 0, 0, err, errlen);
 }
 
 static TlImage *load_library_in(const char *path, int ns, char *err, size_t errlen) {
     if (!g_host) { set_err(err, errlen, "nothing loaded yet"); return NULL; }
-    return load_and_link(path, ns, err, errlen);
+    return load_and_link(path, ns, 0, err, errlen);
 }
 
 extern char **environ;
@@ -2985,7 +3015,7 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
         g_main = exe;
         g_ns_main[0] = exe;
     }
-    if (g_host && g_host->defer_init && !exe->initialized) run_initializers(exe);
+    if (g_host && g_host->defer_init) run_initializers(exe);
     exe->run_count++;
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
@@ -3557,10 +3587,19 @@ static char ***rt__NSGetArgv(void) {
     TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
     return p ? &p->argv : g_main_argv ? &g_main_argv : _NSGetArgv();
 }
+char **tl_ns_envp(int ns) {
+    return (ns > 0 && ns < TL_MAX_NS && g_procs[ns]) ? g_procs[ns]->envp : NULL;
+}
+
 static char ***rt__NSGetEnviron(void) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
-    return p ? &p->envp : g_main_envp ? &g_main_envp : _NSGetEnviron();
+    if (p) return &p->envp;
+    if (g_host && g_host->environ_ptr) {
+        char ***ep = g_host->environ_ptr();
+        if (ep) return ep;
+    }
+    return g_main_envp ? &g_main_envp : _NSGetEnviron();
 }
 
 /* Seatbelt: a program sandboxing "itself" here would sandbox the whole app (and Henge); iOS apps are sandboxed

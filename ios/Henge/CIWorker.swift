@@ -66,10 +66,40 @@ final class CIWorker: ObservableObject {
 
     func startIfEnabled() {
         guard isEnabled else {
-            stop()
+            queue.async {
+                if self.started || self.shouldRun {
+                    self.stop()
+                }
+            }
             return
         }
         start()
+    }
+
+    private func pruneStaleCIFiles() {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        let workDir = ciRootURL.appendingPathComponent("work", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in items {
+                if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   mtime < cutoff {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+        let binDir = ciRootURL.appendingPathComponent("bin", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]),
+           items.count > 24 {
+            let sorted = items.sorted {
+                let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                return a > b
+            }
+            for old in sorted.dropFirst(24) {
+                try? fm.removeItem(at: old)
+            }
+        }
     }
 
     func start() {
@@ -78,6 +108,7 @@ final class CIWorker: ObservableObject {
             guard !self.started else { return }
             self.started = true
             self.authToken = self.loadOrCreateAuthToken()
+            self.pruneStaleCIFiles()
             DispatchQueue.main.async {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
@@ -129,13 +160,16 @@ final class CIWorker: ObservableObject {
 
     func stop() {
         queue.async {
+            let wasActive = self.started || self.shouldRun || self.listener != nil
             self.shouldRun = false
             self.listener?.cancel()
             self.listener = nil
             self.started = false
-            DispatchQueue.main.async {
-                UIApplication.shared.isIdleTimerDisabled = false
-                self.isListening = false
+            if wasActive {
+                DispatchQueue.main.async {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.isListening = false
+                }
             }
         }
     }
@@ -268,10 +302,17 @@ final class CIWorker: ObservableObject {
 
         var headers: [String: String] = [:]
         var contentLength = 0
+        var sawContentLength = false
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if key == "content-length" {
+                if sawContentLength {
+                    return .invalid(400, "Duplicate Content-Length header")
+                }
+                sawContentLength = true
+            }
             headers[key] = val
         }
         if headers["origin"] != nil {
@@ -524,10 +565,13 @@ final class CIWorker: ObservableObject {
                     tempInURL = inURL
                     finalInPath = inURL.path
                 }
+                var timedOut = false
                 defer {
-                    try? FileManager.default.removeItem(at: outURL)
-                    try? FileManager.default.removeItem(at: errURL)
-                    if let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
+                    if !timedOut {
+                        try? FileManager.default.removeItem(at: outURL)
+                        try? FileManager.default.removeItem(at: errURL)
+                        if let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
+                    }
                 }
 
                 let argvStrings = [binPath] + extraArgs
@@ -535,8 +579,10 @@ final class CIWorker: ObservableObject {
                 let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
                 let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
                 defer {
-                    for p in cArgv { free(p) }
-                    for p in cEnvp { free(p) }
+                    if !timedOut {
+                        for p in cArgv { free(p) }
+                        for p in cEnvp { free(p) }
+                    }
                 }
 
                 var errBuf = [CChar](repeating: 0, count: 512)
@@ -560,6 +606,7 @@ final class CIWorker: ObservableObject {
                         )
                     }
                 }
+                if rc == -2 { timedOut = true }
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 let outRead = self.readBoundedFile(outURL)
                 let errRead = self.readBoundedFile(errURL)
