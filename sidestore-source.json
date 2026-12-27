@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.18",
+          "buildVersion": "320",
+          "date": "2026-12-27T20:39:24Z",
+          "localizedDescription": "iDream v0.0.18 (build 320): weak/flat cross-job cache freshness for appearing/disappearing providers and fail-closed wedged drain handling.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.18/iDream-v0.0.18-build320.ipa",
+          "size": 17293697,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.17",
           "buildVersion": "318",
           "date": "2026-12-27T20:22:25Z",
