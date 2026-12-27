@@ -8,22 +8,38 @@ on:
         required: false
         default: ".a + .b"
 
+permissions:
+  contents: read
+
 jobs:
   macos-arm64-on-ipad:
-    runs-on: [self-hosted, ipad-macos]
+    runs-on: [self-hosted, ipad-a12z-bridge]
     timeout-minutes: 10
     steps:
+      - name: Check out reviewed revision
+        uses: actions/checkout@v4
+
+      - name: Verify repository metadata & workflow integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m json.tool sidestore-source.json >/dev/null
+          test -f ios/Henge/CIWorker.swift
+          test -f ios/Henge/Native/henge-tl.c
+          test -f tl/loader/tl_loader.c
+          echo "Checked out revision: $(git rev-parse --short HEAD)"
+
       - name: Check iPad CIWorker Health & JIT
         shell: bash
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
+          export PATH="/opt/ipad-ci/bin:$PATH"
           ipad-exec --health
 
       - name: Run Native Apple Silicon Hello (C) on A12Z iPad
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
+          export PATH="/opt/ipad-ci/bin:$PATH"
           ipad-exec "/Documents/Mac Apps/Hello (C)"
 
       - name: Run Native Apple Silicon jq (arm64 macOS) — Version, Expr, Stdin, Env & Exit Code
@@ -32,8 +48,8 @@ jobs:
           JQ_EXPR: ${{ inputs.jq_expr }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
-          BINS="/home/ansh/ipad-ci/bins"
+          export PATH="/opt/ipad-ci/bin:$PATH"
+          BINS="/opt/ipad-ci/bins"
           ipad-exec "$BINS/jq-macos-arm64" -- --version
           EXPR_OUT=$(printf '{"a":20,"b":22}' | ipad-exec --stdin - "$BINS/jq-macos-arm64" -- -c "$JQ_EXPR")
           echo "jq expr ($JQ_EXPR) output: $EXPR_OUT"
@@ -52,8 +68,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
-          BINS="/home/ansh/ipad-ci/bins"
+          export PATH="/opt/ipad-ci/bin:$PATH"
+          BINS="/opt/ipad-ci/bins"
           TMP_SAMPLE=$(mktemp)
           trap 'rm -f "$TMP_SAMPLE"' EXIT
           REMOTE_SAMPLE="/Documents/CI/work/ci-rg-sample-${GITHUB_RUN_ID}.txt"
@@ -72,5 +88,5 @@ jobs:
       - name: Post-Run iPad Telemetry
         shell: bash
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
+          export PATH="/opt/ipad-ci/bin:$PATH"
           ipad-exec --health
