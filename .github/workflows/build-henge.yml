@@ -66,7 +66,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euxo pipefail
-          brew install xcodegen meson ninja pkg-config
+          brew install xcodegen meson ninja pkg-config libslirp
           # Runner images ship rustup; add the iOS target if it's missing.
           rustup target add aarch64-apple-ios || {
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
@@ -107,6 +107,13 @@ jobs:
       - name: Build the engine
         working-directory: Henge
         run: make ios-lib
+
+      - name: Verify native Mac test linkage (VM lifecycle, TL glue, TL AppKit)
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          make build/test_vm_lifecycle build/test_tl_glue build/test_tl_app
+          ./build/test_vm_lifecycle
 
       - name: Sync version and build number from GitHub Releases
         working-directory: Henge

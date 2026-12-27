@@ -79,6 +79,11 @@ void henge_vm_set_hardware_identity(const char *soc_name, const char *product_na
     }
 }
 
+static void destroy_normal_vm_locked(void) {
+    hv_vm_destroy();
+    henge_jit_release_owner(HENGE_JIT_OWNER_VM);
+}
+
 static void on_exit(int reason, int sync_failed) {
     pthread_rwlock_wrlock(&api_lock);
     state = 3;
@@ -98,8 +103,7 @@ static void on_exit(int reason, int sync_failed) {
     /* The restore stack owns separate USB workers for the installer session.
        Normal guest sessions release everything before another boot is allowed. */
     if (!installer_session) {
-        hv_vm_destroy();
-        henge_jit_release_owner(HENGE_JIT_OWNER_VM);
+        destroy_normal_vm_locked();
     }
     state = 2;
     fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended%s\n",
@@ -128,8 +132,7 @@ static int begin_start(char *err, size_t errlen) {
 
 static int failed_start(void) {
     if (!installer_session) {
-        hv_vm_destroy();
-        henge_jit_release_owner(HENGE_JIT_OWNER_VM);
+        destroy_normal_vm_locked();
     }
     state = installer_session ? 2 : 0;
     pthread_rwlock_unlock(&api_lock);
@@ -221,7 +224,7 @@ int henge_vm_continue(void) {
     int r = hv_vm_continue();
     if (r != 0) {
         /* No threads for its CPUs: it cannot run on. Release it, as a stop would. */
-        hv_vm_destroy();
+        destroy_normal_vm_locked();
         exit_outcome = HENGE_VM_OUTCOME_ERROR;
         state = 2;
     }
@@ -363,7 +366,7 @@ void henge_vm_stop(void) {
         pthread_rwlock_wrlock(&api_lock);
         if (state == 4) {
             int sync_failed = hv_vm_flush_disks() != 0;
-            hv_vm_destroy();
+            destroy_normal_vm_locked();
             exit_reason = HV_EXIT_HALT;
             exit_outcome = sync_failed ? HENGE_VM_OUTCOME_STORAGE_ERROR : HENGE_VM_OUTCOME_HOST_STOP;
             state = 2;
