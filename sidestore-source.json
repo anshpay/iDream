@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.17",
+          "buildVersion": "318",
+          "date": "2026-12-27T20:22:25Z",
+          "localizedDescription": "iDream v0.0.17 (build 318): three-pass shared-dep eviction, fail-closed loader capacity checks, context-bind freshness, and atomic activeJobs tracking.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.17/iDream-v0.0.17-build318.ipa",
+          "size": 17293113,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.16",
           "buildVersion": "316",
           "date": "2026-12-27T19:56:00Z",
