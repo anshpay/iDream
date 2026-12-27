@@ -34,18 +34,24 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
    reason in err if it could not be loaded. Blocks until it returns. */
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen);
 /* Multi-run CI execution: runs an arm64 macOS Mach-O executable with custom argv/envp/cwd inside a persistent
-   bump-allocated JIT arena (processes_as_threads enabled), capturing stdout+stderr into out_path. */
+   JIT arena (processes_as_threads + no_processes + defer_init + writable-segment snapshot reset), capturing stdout
+   into out_path and stderr into err_path. Returns 0..255 guest exit code, -1 on setup/load error, -2 on timeout
+   (note: on iOS, a timed-out guest thread cannot be safely force-killed and marks henge_tl_ci_wedged() == 1). */
 int henge_tl_run_ci(const char *path,
                     int argc, const char *const *argv,
                     int envc, const char *const *envp,
                     const char *cwd,
                     const char *in_path,
                     const char *out_path,
+                    const char *err_path,
+                    int timeout_sec,
+                    int *out_snapshot_reset,
                     char *err, size_t errlen);
 size_t henge_tl_ci_jit_used(void);
 size_t henge_tl_ci_jit_total(void);
 int henge_tl_ci_jobs_run(void);
 int henge_tl_ci_in_flight(void);
+int henge_tl_ci_wedged(void);
 /* A Mac app ran in this launch: no Mac can start, and no other program run, until Henge is opened again. */
 int henge_tl_used(void);
 int henge_tl_ran_program(void);

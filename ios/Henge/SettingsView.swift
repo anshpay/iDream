@@ -12,7 +12,9 @@ struct SettingsView: View {
     @ObservedObject private var extStorage = ExternalInstallStorage.shared
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var moreRam = MoreRamCoordinator.shared
+    @ObservedObject private var ciWorker = CIWorker.shared
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
+    @AppStorage(CIWorker.enabledKey) private var ciWorkerEnabled = false
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
@@ -257,6 +259,19 @@ struct SettingsView: View {
                             Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
                         )
                     )
+                }
+                .listRowBackground(Desk.card)
+                Section(L10n.text("USB CI Worker")) {
+                    Toggle(L10n.text("Enable USB CI Worker (127.0.0.1:2727)"), isOn: Binding(
+                        get: { ciWorkerEnabled || ciWorker.isEnabled },
+                        set: { newVal in
+                            ciWorkerEnabled = newVal
+                            ciWorker.setEnabled(newVal)
+                        }
+                    ))
+                    LabeledContent(L10n.text("Status"), value: ciWorker.isListening ? L10n.text("Listening on 127.0.0.1:2727") : L10n.text("Stopped"))
+                    Text(L10n.text("Allows a USB-paired host (via iproxy and the per-device token in Documents/CI/.token) to run native arm64 macOS CLI jobs and keeps the screen awake while enabled."))
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
                 Section(L10n.text("Diagnostic Logs")) {

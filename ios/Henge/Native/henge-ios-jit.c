@@ -583,15 +583,20 @@ HENGE_EXPORT bool henge_ios_jit_failed_above_low_limit(void)
     return g_jit_above_low_limit;
 }
 
+static _Atomic bool henge_prewarmed_ready = false;
+
 HENGE_EXPORT bool henge_ios_jit_prewarm(size_t bytes)
 {
     if (henge_prewarm_done) {
-        return henge_prewarmed.rw_addr != NULL;
+        return atomic_load_explicit(&henge_prewarmed_ready, memory_order_acquire);
     }
     henge_prewarm_done = true;
     g_jit_above_low_limit = false;
     henge_ios_hold_high();
     henge_prewarmed = henge_ios_jit_allocate_real(bytes);
+    if (henge_prewarmed.rw_addr != NULL) {
+        atomic_store_explicit(&henge_prewarmed_ready, true, memory_order_release);
+    }
     fprintf(stderr, "[henge-jit] prewarm %s: %zu bytes\n",
             henge_prewarmed.rw_addr ? "OK" : "FAILED", bytes);
     return henge_prewarmed.rw_addr != NULL;
@@ -603,11 +608,12 @@ HENGE_EXPORT bool henge_ios_jit_prewarm(size_t bytes)
  */
 HENGE_EXPORT bool henge_ios_jit_prewarm_self(size_t bytes)
 {
-    if (henge_prewarmed.rw_addr) return true;
+    if (atomic_load_explicit(&henge_prewarmed_ready, memory_order_acquire)) return true;
     HengeDualMapping m = henge_self_dual_mapping(bytes);
     if (!m.rw_addr) return false;
     henge_prewarmed = m;
     henge_prewarm_done = true;
+    atomic_store_explicit(&henge_prewarmed_ready, true, memory_order_release);
     fprintf(stderr, "[henge-jit] prewarm (self, %s) OK: %zu bytes\n", g_self_route ? g_self_route : "?", m.size);
     return true;
 }
@@ -615,7 +621,7 @@ HENGE_EXPORT bool henge_ios_jit_prewarm_self(size_t bytes)
 /* The held region, for the native runtime (translation-layer/henge-tl-load.c looks this up by name). */
 HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void)
 {
-    return henge_prewarmed.rw_addr ? &henge_prewarmed : NULL;
+    return atomic_load_explicit(&henge_prewarmed_ready, memory_order_acquire) ? &henge_prewarmed : NULL;
 }
 
 /*

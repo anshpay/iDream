@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "henge-ios-jit.h"
@@ -206,11 +207,11 @@ static _Atomic int exit_code;
 /* The program's exit() ends its own thread, not Henge. */
 static void guest_exit(int code) {
     fflush(NULL);
-    atomic_store(&exit_code, code);
+    atomic_store(&exit_code, code & 0xFF);
     pthread_exit(NULL);
 }
 
-/* Closing host stdin/stdout/stderr would destroy the shared FILE* streams for subsequent CI runs. */
+/* Closing or rebinding host stdin/stdout/stderr would corrupt shared FILE* streams for subsequent CI runs. */
 static int guest_fclose(FILE *fp) {
     if (fp == stdin || fp == stdout || fp == stderr) {
         fflush(fp);
@@ -219,14 +220,178 @@ static int guest_fclose(FILE *fp) {
     return fclose(fp);
 }
 
+static FILE *guest_freopen(const char *path, const char *mode, FILE *fp) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        fflush(fp);
+        if (!path) return fp;
+        errno = EACCES;
+        return NULL;
+    }
+    return freopen(path, mode, fp);
+}
+
+static int guest_setvbuf(FILE *fp, char *buf, int mode, size_t size) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        /* Never retain a pointer into guest stack/BSS inside host FILE*. */
+        return setvbuf(fp, NULL, mode, buf ? 0 : size);
+    }
+    return setvbuf(fp, buf, mode, size);
+}
+
+static void guest_setbuf(FILE *fp, char *buf) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        (void)setvbuf(fp, NULL, buf ? _IOFBF : _IONBF, 0);
+        return;
+    }
+    setbuf(fp, buf);
+}
+
+static void guest_setbuffer(FILE *fp, char *buf, size_t size) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        (void)setvbuf(fp, NULL, buf ? _IOFBF : _IONBF, 0);
+        return;
+    }
+    setbuffer(fp, buf, (int)size);
+}
+
+static int guest_setlinebuf(FILE *fp) {
+    if (fp == stdin || fp == stdout || fp == stderr) {
+        return setvbuf(fp, NULL, _IOLBF, 0);
+    }
+    return setlinebuf(fp);
+}
+
+/* Isolated per-run guest environment table so CI jobs never mutate host environ (POSIX UB on multi-threaded iOS). */
+static pthread_mutex_t g_ci_env_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_ci_env_active = 0;
+static char **g_ci_env_items = NULL;
+static size_t g_ci_env_count = 0;
+static size_t g_ci_env_cap = 0;
+
+static void ci_env_clear_locked(void) {
+    for (size_t i = 0; i < g_ci_env_count; i++) free(g_ci_env_items[i]);
+    free(g_ci_env_items);
+    g_ci_env_items = NULL;
+    g_ci_env_count = 0;
+    g_ci_env_cap = 0;
+}
+
+static int ci_env_set_locked(const char *name, const char *value, int overwrite) {
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < g_ci_env_count; i++) {
+        if (strncmp(g_ci_env_items[i], name, nlen) == 0 && g_ci_env_items[i][nlen] == '=') {
+            if (!overwrite) return 0;
+            size_t vlen = strlen(value ? value : "");
+            char *entry = malloc(nlen + 1 + vlen + 1);
+            if (!entry) { errno = ENOMEM; return -1; }
+            memcpy(entry, name, nlen);
+            entry[nlen] = '=';
+            memcpy(entry + nlen + 1, value ? value : "", vlen + 1);
+            free(g_ci_env_items[i]);
+            g_ci_env_items[i] = entry;
+            return 0;
+        }
+    }
+    if (g_ci_env_count + 1 >= g_ci_env_cap) {
+        size_t ncap = g_ci_env_cap ? g_ci_env_cap * 2 : 16;
+        char **ni = realloc(g_ci_env_items, ncap * sizeof *ni);
+        if (!ni) { errno = ENOMEM; return -1; }
+        g_ci_env_items = ni;
+        g_ci_env_cap = ncap;
+    }
+    size_t vlen = strlen(value ? value : "");
+    char *entry = malloc(nlen + 1 + vlen + 1);
+    if (!entry) { errno = ENOMEM; return -1; }
+    memcpy(entry, name, nlen);
+    entry[nlen] = '=';
+    memcpy(entry + nlen + 1, value ? value : "", vlen + 1);
+    g_ci_env_items[g_ci_env_count++] = entry;
+    g_ci_env_items[g_ci_env_count] = NULL;
+    return 0;
+}
+
+static char *guest_getenv(const char *name) {
+    if (!name || !*name) return NULL;
+    if (!atomic_load(&g_ci_env_active)) return getenv(name);
+    size_t nlen = strlen(name);
+    char *res = NULL;
+    pthread_mutex_lock(&g_ci_env_mu);
+    for (size_t i = 0; i < g_ci_env_count; i++) {
+        if (strncmp(g_ci_env_items[i], name, nlen) == 0 && g_ci_env_items[i][nlen] == '=') {
+            res = g_ci_env_items[i] + nlen + 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ci_env_mu);
+    return res;
+}
+
+static int guest_setenv(const char *name, const char *value, int overwrite) {
+    if (!atomic_load(&g_ci_env_active)) return setenv(name, value, overwrite);
+    pthread_mutex_lock(&g_ci_env_mu);
+    int r = ci_env_set_locked(name, value, overwrite);
+    pthread_mutex_unlock(&g_ci_env_mu);
+    return r;
+}
+
+static int guest_unsetenv(const char *name) {
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    if (!atomic_load(&g_ci_env_active)) return unsetenv(name);
+    size_t nlen = strlen(name);
+    pthread_mutex_lock(&g_ci_env_mu);
+    for (size_t i = 0; i < g_ci_env_count; i++) {
+        if (strncmp(g_ci_env_items[i], name, nlen) == 0 && g_ci_env_items[i][nlen] == '=') {
+            free(g_ci_env_items[i]);
+            memmove(&g_ci_env_items[i], &g_ci_env_items[i + 1], (g_ci_env_count - i) * sizeof *g_ci_env_items);
+            g_ci_env_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ci_env_mu);
+    return 0;
+}
+
+static int guest_putenv(char *string) {
+    if (!string) { errno = EINVAL; return -1; }
+    if (!atomic_load(&g_ci_env_active)) return putenv(string);
+    const char *eq = strchr(string, '=');
+    if (!eq) return guest_unsetenv(string);
+    size_t klen = (size_t)(eq - string);
+    char *k = malloc(klen + 1);
+    if (!k) { errno = ENOMEM; return -1; }
+    memcpy(k, string, klen);
+    k[klen] = '\0';
+    int r = guest_setenv(k, eq + 1, 1);
+    free(k);
+    return r;
+}
+
 static void *shim_lookup(const char *install_name, const char *symbol) {
-    if (!strstr(install_name, "libSystem") && strncmp(install_name, "/usr/lib/system/", 16) != 0) return NULL;
+    if (install_name && install_name[0] != '\0' &&
+        !strstr(install_name, "libSystem") &&
+        strncmp(install_name, "/usr/lib/system/", 16) != 0) return NULL;
     if (!strcmp(symbol, "_exit") || !strcmp(symbol, "__exit") || !strcmp(symbol, "__Exit") || !strcmp(symbol, "_quick_exit")) return (void *)guest_exit;
     if (!strcmp(symbol, "_fclose")) return (void *)guest_fclose;
+    if (!strcmp(symbol, "_freopen")) return (void *)guest_freopen;
+    if (!strcmp(symbol, "_setvbuf")) return (void *)guest_setvbuf;
+    if (!strcmp(symbol, "_setbuf")) return (void *)guest_setbuf;
+    if (!strcmp(symbol, "_setbuffer")) return (void *)guest_setbuffer;
+    if (!strcmp(symbol, "_setlinebuf")) return (void *)guest_setlinebuf;
+    if (!strcmp(symbol, "_getenv")) return (void *)guest_getenv;
+    if (!strcmp(symbol, "_setenv")) return (void *)guest_setenv;
+    if (!strcmp(symbol, "_unsetenv")) return (void *)guest_unsetenv;
+    if (!strcmp(symbol, "_putenv")) return (void *)guest_putenv;
     return NULL;
 }
 
+static int g_ci_log_fd = -1;
 static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
+static void ci_log_line(const char *line) {
+    int fd = g_ci_log_fd;
+    if (fd >= 0) dprintf(fd, "%s\n", line);
+    else fprintf(stderr, "%s\n", line);
+}
 
 typedef struct RunArgs {
     TlImage *exe;
@@ -309,6 +474,7 @@ static _Atomic size_t g_ci_jit_used = 0;
 static _Atomic size_t g_ci_jit_total = 0;
 static _Atomic int g_ci_jobs_run = 0;
 static _Atomic int g_ci_in_flight = 0;
+static _Atomic int g_ci_wedged = 0;
 
 size_t henge_tl_ci_jit_used(void) {
     return atomic_load(&g_ci_jit_used);
@@ -325,18 +491,40 @@ size_t henge_tl_ci_jit_total(void) {
 
 int henge_tl_ci_jobs_run(void) { return atomic_load(&g_ci_jobs_run); }
 int henge_tl_ci_in_flight(void) { return atomic_load(&g_ci_in_flight); }
+int henge_tl_ci_wedged(void) { return atomic_load(&g_ci_wedged); }
 
-typedef struct CiRunArgs {
+typedef struct CiRunState {
     TlImage *exe;
     int argc;
     const char *const *argv;
     const char *const *envp;
-} CiRunArgs;
+    pthread_mutex_t mu;
+    pthread_cond_t cond;
+    int done;
+    int detached;
+} CiRunState;
+
+static void ci_run_cleanup(void *opaque) {
+    CiRunState *s = opaque;
+    pthread_mutex_lock(&s->mu);
+    s->done = 1;
+    int should_free = s->detached;
+    pthread_cond_signal(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    if (should_free) {
+        pthread_cond_destroy(&s->cond);
+        pthread_mutex_destroy(&s->mu);
+        free(s);
+    }
+}
 
 static void *ci_run_thread(void *opaque) {
-    CiRunArgs *a = opaque;
-    atomic_store(&exit_code, tl_run_main(a->exe, a->argc, a->argv, a->envp));
+    CiRunState *s = opaque;
+    pthread_cleanup_push(ci_run_cleanup, s);
+    int rc = tl_run_main(s->exe, s->argc, s->argv, s->envp);
+    atomic_store(&exit_code, rc & 0xFF);
     fflush(NULL);
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -346,7 +534,15 @@ int henge_tl_run_ci(const char *path,
                     const char *cwd,
                     const char *in_path,
                     const char *out_path,
+                    const char *err_path,
+                    int timeout_sec,
+                    int *out_snapshot_reset,
                     char *err, size_t errlen) {
+    if (out_snapshot_reset) *out_snapshot_reset = 0;
+    if (atomic_load(&g_ci_wedged)) {
+        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out guest thread; relaunch iDream.");
+        return -1;
+    }
     int vm = henge_vm_state();
     if (vm == 1 || vm == 3 || vm == 4) {
         snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once.");
@@ -358,98 +554,165 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
     pthread_mutex_lock(&g_ci_mu);
+    if (atomic_load(&g_ci_wedged)) {
+        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out guest thread; relaunch iDream.");
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+    if (!g_ci_host_init && (atomic_load(&runs) || atomic_load(&henge_tl_ran))) {
+        snprintf(err, errlen, "Another Mac app or VM already used the JIT region in this launch; relaunch iDream.");
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
     atomic_store(&g_ci_in_flight, 1);
     if (!g_ci_host_init) {
+        if (g_ci_log_fd < 0) g_ci_log_fd = dup(2);
         memset(&g_ci_host, 0, sizeof g_ci_host);
         tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
         g_ci_host.map_install_name = tl_ios_map_install_name;
         g_ci_host.shim_lookup = shim_lookup;
-        g_ci_host.log = log_line;
+        g_ci_host.log = ci_log_line;
         g_ci_host.processes_as_threads = 1;
+        g_ci_host.no_processes = 1;
+        g_ci_host.ios_kernel_rules = 1;
         g_ci_host.soft_missing = 1;
         g_ci_host.case_insensitive_fs = 1;
         g_ci_host.snapshot_data = 1;
+        g_ci_host.defer_init = 1;
         g_ci_host_init = 1;
         atomic_store(&g_ci_jit_total, g_ci_host.size);
         atomic_store(&henge_tl_ran, 1);
+        henge_tl_mark_ran();
     }
-    if (g_ci_host.size > (4u << 20) && g_ci_host.used > g_ci_host.size - (4u << 20)) {
-        snprintf(err, errlen, "JIT arena nearly exhausted (%zu/%zu MiB); relaunch iDream to reset.",
-                 g_ci_host.used >> 20, g_ci_host.size >> 20);
-        atomic_store(&g_ci_in_flight, 0);
-        pthread_mutex_unlock(&g_ci_mu);
-        return -1;
-    }
-    fprintf(stderr, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
+    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
             path, g_ci_host.used >> 20, g_ci_host.size >> 20);
     TlImage *exe = tl_load(&g_ci_host, path, err, errlen);
     atomic_store(&g_ci_jit_used, g_ci_host.used);
     if (!exe) {
-        fprintf(stderr, "henge: ci: load failed: %s\n", err);
+        dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: load failed: %s\n", err);
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
-    fprintf(stderr, "henge: ci: loaded at %p, %zu bytes, %d missing symbols\n",
+    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: loaded at %p, %zu bytes, %d missing symbols\n",
             tl_image_base(exe), tl_image_size(exe), tl_missing_count());
 
     int ac = argc > 0 ? argc : 1;
     const char **av = calloc((size_t)ac + 1, sizeof(char *));
+    if (!av) {
+        snprintf(err, errlen, "Out of memory allocating argv.");
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
     if (argc > 0 && argv) {
         for (int i = 0; i < argc; i++) av[i] = argv[i];
     } else {
         av[0] = path;
     }
-    char home_buf[1100];
+
     const char *tmp = getenv("TMPDIR");
-    snprintf(home_buf, sizeof home_buf, "HOME=%s", tmp && *tmp ? tmp : "/tmp");
-    const char **ev = calloc((size_t)(envc > 0 ? envc : 0) + 2, sizeof(char *));
-    int ei = 0;
-    int has_home = 0;
-    char **saved_env_keys = envc > 0 ? calloc((size_t)envc, sizeof(char *)) : NULL;
-    char **saved_env_vals = envc > 0 ? calloc((size_t)envc, sizeof(char *)) : NULL;
-    int n_saved_env = 0;
+    const char *home_dir = (tmp && *tmp) ? tmp : "/tmp";
+    pthread_mutex_lock(&g_ci_env_mu);
+    ci_env_clear_locked();
+    (void)ci_env_set_locked("HOME", home_dir, 1);
+    (void)ci_env_set_locked("TMPDIR", home_dir, 1);
+    (void)ci_env_set_locked("PATH", "/usr/bin:/bin", 1);
     if (envc > 0 && envp) {
         for (int i = 0; i < envc; i++) {
-            if (envp[i]) {
-                if (strncmp(envp[i], "HOME=", 5) == 0) has_home = 1;
-                ev[ei++] = envp[i];
-                const char *eq = strchr(envp[i], '=');
-                if (eq && eq > envp[i] && saved_env_keys && saved_env_vals) {
-                    size_t klen = (size_t)(eq - envp[i]);
-                    char *k = malloc(klen + 1);
-                    if (k) {
-                        memcpy(k, envp[i], klen);
-                        k[klen] = '\0';
-                        const char *prev = getenv(k);
-                        saved_env_keys[n_saved_env] = k;
-                        saved_env_vals[n_saved_env] = prev ? strdup(prev) : NULL;
-                        n_saved_env++;
-                        setenv(k, eq + 1, 1);
-                    }
-                }
+            if (!envp[i]) continue;
+            const char *eq = strchr(envp[i], '=');
+            if (!eq || eq == envp[i]) continue;
+            size_t klen = (size_t)(eq - envp[i]);
+            char *k = malloc(klen + 1);
+            if (k) {
+                memcpy(k, envp[i], klen);
+                k[klen] = '\0';
+                (void)ci_env_set_locked(k, eq + 1, 1);
+                free(k);
             }
         }
     }
-    if (!has_home) ev[ei++] = home_buf;
-    ev[ei] = NULL;
-
-    if (tl_image_runs(exe) > 0) {
-        (void)tl_reset_image(exe);
+    const char **ev = calloc(g_ci_env_count + 1, sizeof(char *));
+    if (ev) {
+        for (size_t i = 0; i < g_ci_env_count; i++) ev[i] = g_ci_env_items[i];
     }
+    pthread_mutex_unlock(&g_ci_env_mu);
+    if (!ev) {
+        free(av);
+        snprintf(err, errlen, "Out of memory allocating envp.");
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+
+    int snap_reset = tl_image_has_snapshot(exe);
+    if (tl_image_runs(exe) > 0) {
+        snap_reset = tl_reset_image(exe);
+    }
+    if (out_snapshot_reset) *out_snapshot_reset = snap_reset;
 
     char prev_cwd[1024] = "";
     int changed_cwd = 0;
     if (cwd && *cwd) {
-        if (getcwd(prev_cwd, sizeof prev_cwd) != NULL && chdir(cwd) == 0) changed_cwd = 1;
+        if (getcwd(prev_cwd, sizeof prev_cwd) == NULL || chdir(cwd) != 0) {
+            snprintf(err, errlen, "Failed to chdir to %s: %s", cwd, strerror(errno));
+            free(av);
+            free(ev);
+            pthread_mutex_lock(&g_ci_env_mu);
+            ci_env_clear_locked();
+            pthread_mutex_unlock(&g_ci_env_mu);
+            atomic_store(&g_ci_in_flight, 0);
+            pthread_mutex_unlock(&g_ci_mu);
+            return -1;
+        }
+        changed_cwd = 1;
     }
 
-    int in_fd = open((in_path && *in_path) ? in_path : "/dev/null", O_RDONLY);
-    int out = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    const char *actual_in = (in_path && *in_path) ? in_path : "/dev/null";
+    int in_fd = open(actual_in, O_RDONLY);
+    int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    int err_fd = (err_path && *err_path) ? open(err_path, O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
+    if (in_fd < 0 || out_fd < 0 || (err_path && *err_path && err_fd < 0)) {
+        int e = errno;
+        snprintf(err, errlen, "Failed to open stdio redirect files: %s", strerror(e));
+        if (in_fd >= 0) close(in_fd);
+        if (out_fd >= 0) close(out_fd);
+        if (err_fd >= 0) close(err_fd);
+        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
+        free(av);
+        free(ev);
+        pthread_mutex_lock(&g_ci_env_mu);
+        ci_env_clear_locked();
+        pthread_mutex_unlock(&g_ci_env_mu);
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+
+    CiRunState *state = calloc(1, sizeof *state);
+    if (!state) {
+        close(in_fd); close(out_fd); if (err_fd >= 0) close(err_fd);
+        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
+        free(av); free(ev);
+        pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
+        snprintf(err, errlen, "Out of memory allocating thread state.");
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+    state->exe = exe;
+    state->argc = ac;
+    state->argv = av;
+    state->envp = ev;
+    pthread_mutex_init(&state->mu, NULL);
+    pthread_cond_init(&state->cond, NULL);
+
     fflush(NULL);
     int saved0 = dup(0), saved1 = dup(1), saved2 = dup(2);
-    if (in_fd >= 0) dup2(in_fd, 0);
-    if (out >= 0) dup2(out, 1), dup2(out, 2);
+    dup2(in_fd, 0);
+    dup2(out_fd, 1);
+    dup2(err_fd >= 0 ? err_fd : out_fd, 2);
     fpurge(stdin);
     clearerr(stdin);
     clearerr(stdout);
@@ -458,14 +721,58 @@ int henge_tl_run_ci(const char *path,
     optreset = 1;
     opterr = 1;
     atomic_store(&exit_code, -1);
-    CiRunArgs a = {exe, ac, av, ev};
+    atomic_store(&g_ci_env_active, 1);
+
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_t t;
-    int started = pthread_create(&t, &attr, ci_run_thread, &a) == 0;
+    int started = pthread_create(&t, &attr, ci_run_thread, state) == 0;
     pthread_attr_destroy(&attr);
-    if (started) pthread_join(t, NULL);
+
+    int timed_out = 0;
+    if (started) {
+        if (timeout_sec > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += timeout_sec;
+            pthread_mutex_lock(&state->mu);
+            while (!state->done) {
+                int wr = pthread_cond_timedwait(&state->cond, &state->mu, &ts);
+                if (wr == ETIMEDOUT && !state->done) {
+                    timed_out = 1;
+                    state->detached = 1;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&state->mu);
+            if (timed_out) {
+                pthread_detach(t);
+                atomic_store(&g_ci_wedged, 1);
+            } else {
+                pthread_join(t, NULL);
+            }
+        } else {
+            pthread_join(t, NULL);
+        }
+    }
+
+    if (timed_out) {
+        /* Leave stdio/env/av/ev untouched so the detached wedged thread cannot UAF; mark worker wedged. */
+        if (saved0 >= 0) close(saved0);
+        if (saved1 >= 0) close(saved1);
+        if (saved2 >= 0) close(saved2);
+        close(in_fd);
+        close(out_fd);
+        if (err_fd >= 0) close(err_fd);
+        snprintf(err, errlen, "Execution timed out after %ds; worker thread wedged until iDream relaunch.", timeout_sec);
+        dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s timed out after %ds\n", path, timeout_sec);
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -2;
+    }
+
+    atomic_store(&g_ci_env_active, 0);
     fflush(NULL);
     fpurge(stdin);
     clearerr(stdin);
@@ -474,23 +781,23 @@ int henge_tl_run_ci(const char *path,
     if (saved0 >= 0) dup2(saved0, 0), close(saved0);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
-    if (in_fd >= 0) close(in_fd);
-    if (out >= 0) close(out);
+    close(in_fd);
+    close(out_fd);
+    if (err_fd >= 0) close(err_fd);
     if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
-    for (int i = n_saved_env - 1; i >= 0; i--) {
-        if (saved_env_vals[i]) setenv(saved_env_keys[i], saved_env_vals[i], 1);
-        else unsetenv(saved_env_keys[i]);
-        free(saved_env_keys[i]);
-        free(saved_env_vals[i]);
-    }
-    free(saved_env_keys);
-    free(saved_env_vals);
+    pthread_mutex_lock(&g_ci_env_mu);
+    ci_env_clear_locked();
+    pthread_mutex_unlock(&g_ci_env_mu);
+    pthread_cond_destroy(&state->cond);
+    pthread_mutex_destroy(&state->mu);
+    free(state);
     free(av);
     free(ev);
+
     int code = started ? atomic_load(&exit_code) : -1;
     if (!started) snprintf(err, errlen, "No thread for the program.");
     atomic_fetch_add(&g_ci_jobs_run, 1);
-    fprintf(stderr, "henge: ci: %s returned %d\n", path, code);
+    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s returned %d\n", path, code);
     atomic_store(&g_ci_in_flight, 0);
     pthread_mutex_unlock(&g_ci_mu);
     return code;

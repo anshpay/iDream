@@ -71,7 +71,7 @@ struct TlImage {
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
     int ns;          /* the "process" it belongs to: 0 the program, 1.. what it started (processes as threads) */
-    time_t file_mtime;
+    struct timespec file_mtimespec;
     uint8_t *clean_segs[TL_MAX_SEGS];
     uint64_t clean_sizes[TL_MAX_SEGS];
     int has_clean_snap;
@@ -106,7 +106,8 @@ static int g_main_argc; /* the program's own arguments (not its host's), once it
 static char **g_main_argv;
 static char **g_main_envp;
 static const char **g_main_vec;
-static char *g_main_exe_path;
+static char **g_main_owned;
+static int g_main_nowned;
 static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2110,8 +2111,8 @@ static uint64_t host_symbol(void *handle, const char *install_name, const char *
         void *s = tl_runtime_lookup(sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
-    if (g_host->shim_lookup && install_name) {
-        void *s = g_host->shim_lookup(install_name, sym);
+    if (g_host->shim_lookup) {
+        void *s = g_host->shim_lookup(install_name ? install_name : "", sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
     if (!handle || sym[0] != '_') return 0;
@@ -2665,7 +2666,13 @@ static void run_initializers(TlImage *im) {
     ProgramVars vars = {im->base, _NSGetArgc(), (const char ***)_NSGetArgv(), (const char ***)_NSGetEnviron(),
                         (const char **)_NSGetProgname()};
     TlProc *proc = im->ns > 0 && im->ns < TL_MAX_NS ? g_procs[im->ns] : NULL;
-    if (proc) vars.NXArgcPtr = &proc->argc, vars.NXArgvPtr = (const char ***)&proc->argv, vars.environPtr = (const char ***)&proc->envp;
+    if (proc) {
+        vars.NXArgcPtr = &proc->argc, vars.NXArgvPtr = (const char ***)&proc->argv, vars.environPtr = (const char ***)&proc->envp;
+    } else if (im->ns == 0 && g_main_argv) {
+        vars.NXArgcPtr = &g_main_argc;
+        vars.NXArgvPtr = (const char ***)&g_main_argv;
+        if (g_main_envp) vars.environPtr = (const char ***)&g_main_envp;
+    }
     static const char *apple_storage[] = {NULL};
     const char **apple = apple_storage;
     each_section(im, ^(const struct section_64 *sect, uint8_t *addr) {
@@ -2688,28 +2695,90 @@ static void run_initializers(TlImage *im) {
 static TlImage *g_pending[512];
 static int g_npending;
 
+static void detach_and_release_image(TlImage *old) {
+    if (!old) return;
+    if (g_main == old) g_main = NULL;
+    if (old->ns >= 0 && old->ns < TL_MAX_NS && g_ns_main[old->ns] == old) g_ns_main[old->ns] = NULL;
+    TlImage **pp = &g_images;
+    while (*pp) {
+        if (*pp == old) { *pp = old->next; break; }
+        pp = &(*pp)->next;
+    }
+    int n = g_norder;
+    for (int i = 0; i < n; i++) {
+        if (g_order[i] == old) {
+            memmove(&g_order[i], &g_order[i + 1], (size_t)(n - i - 1) * sizeof *g_order);
+            g_norder = n - 1;
+            break;
+        }
+    }
+    for (int i = 0; i < g_ntlv; i++) {
+        if (g_tlv_images[i] == old) {
+            pthread_key_delete(old->tlv_key);
+            memmove(&g_tlv_images[i], &g_tlv_images[i + 1], (size_t)(g_ntlv - i - 1) * sizeof *g_tlv_images);
+            g_ntlv--;
+            break;
+        }
+    }
+    for (int i = 0; i < old->nsegs; i++) {
+        free(old->clean_segs[i]);
+        old->clean_segs[i] = NULL;
+    }
+    for (int i = 0; i < old->ndeps; i++) free(old->deps[i].install_name);
+    for (int i = 0; i < old->nrpaths; i++) free(old->rpaths[i]);
+    if (old->map && old->map != MAP_FAILED) munmap(old->map, old->maplen);
+    if (old->fd >= 0) close(old->fd);
+    free(old->path);
+    free(old->dir);
+    free(old);
+}
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     struct stat st;
     int have_st = (stat(path, &st) == 0);
-    for (TlImage *im = g_images; im; im = im->next)
-        if (!strcmp(im->path, path) && im->ns == g_loading_ns &&
-            (!have_st || (im->file_mtime == st.st_mtime && im->maplen == (size_t)st.st_size))) return im;
+    TlImage *stale = NULL;
+    for (TlImage *im = g_images; im; im = im->next) {
+        if (!strcmp(im->path, path) && im->ns == g_loading_ns) {
+            if (!have_st || (im->file_mtimespec.tv_sec == st.st_mtimespec.tv_sec &&
+                             im->file_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec &&
+                             im->maplen == (size_t)st.st_size)) {
+                if (im->fmh && im->fmh->filetype == MH_EXECUTE) {
+                    if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
+                    if (im->ns == 0) g_main = im;
+                }
+                return im;
+            }
+            stale = im;
+            break;
+        }
+    }
+    if (stale) detach_and_release_image(stale);
     TlImage *im = calloc(1, sizeof *im);
+    im->fd = -1;
     im->ns = g_loading_ns;
     im->path = strdup(path);
     im->dir = strdup(path);
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
     im->fd = open(path, O_RDONLY);
-    if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
-    im->file_mtime = st.st_mtime;
+    if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); if (im->fd >= 0) close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
+    im->file_mtimespec = st.st_mtimespec;
     im->maplen = (size_t)st.st_size;
     im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
-    if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); return NULL; }
-    if (parse(im, err, errlen) || map_segments(im, err, errlen)) return NULL;
-    if (im->fmh->filetype == MH_EXECUTE && !main_of(im->ns)) {
+    if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
+    if (parse(im, err, errlen) || map_segments(im, err, errlen)) {
+        munmap(im->map, im->maplen);
+        close(im->fd);
+        for (int i = 0; i < im->ndeps; i++) free(im->deps[i].install_name);
+        for (int i = 0; i < im->nrpaths; i++) free(im->rpaths[i]);
+        free(im->path);
+        free(im->dir);
+        free(im);
+        return NULL;
+    }
+    if (im->fmh->filetype == MH_EXECUTE) {
         if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
-        if (im->ns == 0 && !g_main) g_main = im;
+        if (im->ns == 0) g_main = im;
     }
     /* Listed before its libraries load, so a cycle finds it. */
     im->next = g_images;
@@ -2795,14 +2864,14 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
             size_t total = 0;
             for (int s = 0; s < im->nsegs; s++) {
                 TlSeg *g = &im->segs[s];
-                if (!g->vmsize || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
                 total += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
             }
             if (total == 0 || total > (64u << 20)) continue;
             int ok = 1;
             for (int s = 0; s < im->nsegs; s++) {
                 TlSeg *g = &im->segs[s];
-                if (!g->vmsize || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
                 uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
                 uint8_t *snap = malloc((size_t)span);
                 if (!snap) { ok = 0; break; }
@@ -2821,8 +2890,9 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
             }
         }
     }
+    int defer = g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
-    run_initializers(exe);
+    if (!defer) run_initializers(exe);
     return exe;
 }
 
@@ -2844,14 +2914,16 @@ static void reset_image_rec(TlImage *im) {
 }
 
 int tl_image_runs(const TlImage *im) { return im ? im->run_count : 0; }
+int tl_image_has_snapshot(const TlImage *im) { return im ? im->has_clean_snap : 0; }
 
 int tl_reset_image(TlImage *im) {
-    if (!im || !im->has_clean_snap) return 0;
+    if (!im) return 0;
     pthread_mutex_lock(&g_lock);
     reset_image_rec(im);
+    int defer = g_host ? g_host->defer_init : 0;
     pthread_mutex_unlock(&g_lock);
-    run_initializers(im);
-    return 1;
+    if (!defer) run_initializers(im);
+    return im->has_clean_snap ? 1 : 0;
 }
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
@@ -2879,26 +2951,55 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     const char **env = envp && envp[0] ? envp : (const char **)environ;
     int ne = 0;
     while (env && env[ne]) ne++;
-    const char **v = calloc((size_t)argc + ne + 4, sizeof *v);
-    if (!v) return -1;
-    memcpy(v, argv, (size_t)argc * sizeof *v);
-    if (ne) memcpy(v + argc + 1, env, (size_t)ne * sizeof *v);
+    const char **v = calloc((size_t)argc + (size_t)ne + 4, sizeof *v);
+    char **owned = calloc((size_t)argc + (size_t)ne + 2, sizeof *owned);
+    if (!v || !owned) { free(v); free(owned); return -1; }
+    int nowned = 0;
+    for (int i = 0; i < argc; i++) {
+        char *s = strdup(argv[i] ? argv[i] : "");
+        if (!s) goto oom;
+        owned[nowned++] = s;
+        v[i] = s;
+    }
+    for (int i = 0; i < ne; i++) {
+        char *s = strdup(env[i] ? env[i] : "");
+        if (!s) goto oom;
+        owned[nowned++] = s;
+        v[argc + 1 + i] = s;
+    }
     char *exe_path = NULL;
-    if (asprintf(&exe_path, "executable_path=%s", exe->path) > 0) v[argc + ne + 2] = exe_path;
+    if (asprintf(&exe_path, "executable_path=%s", exe->path) > 0 && exe_path) {
+        owned[nowned++] = exe_path;
+        v[argc + ne + 2] = exe_path;
+    }
     if (exe->ns == 0) {
+        for (int i = 0; i < g_main_nowned; i++) free(g_main_owned[i]);
+        free(g_main_owned);
         free(g_main_vec);
-        free(g_main_exe_path);
         g_main_vec = v;
-        g_main_exe_path = exe_path;
+        g_main_owned = owned;
+        g_main_nowned = nowned;
         g_main_argc = argc;
         g_main_argv = (char **)v;
         g_main_envp = (char **)(v + argc + 1);
         g_main = exe;
         g_ns_main[0] = exe;
     }
+    if (g_host && g_host->defer_init && !exe->initialized) run_initializers(exe);
     exe->run_count++;
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
-    return entry(argc, v, v + argc + 1, v + argc + ne + 2);
+    int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
+    if (exe->ns != 0) {
+        for (int i = 0; i < nowned; i++) free(owned[i]);
+        free(owned);
+        free(v);
+    }
+    return rc;
+oom:
+    for (int i = 0; i < nowned; i++) free(owned[i]);
+    free(owned);
+    free(v);
+    return -1;
 }
 
 void *tl_image_base(const TlImage *im) { return im->base; }
@@ -3075,13 +3176,20 @@ static void *rt_dlsym(void *handle, const char *name) {
     }
     if (handle == RTLD_DEFAULT || handle == RTLD_NEXT || handle == RTLD_SELF || handle == RTLD_MAIN_ONLY) {
         int ns = ns_of(__builtin_return_address(0));
+        if (handle == RTLD_MAIN_ONLY) {
+            TlImage *m = main_of(ns);
+            if (m) {
+                uint64_t v = image_export(m, sym, &found);
+                if (found) return (void *)v;
+            }
+            return NULL;
+        }
         int n = g_norder;
         for (int i = 0; i < n; i++) {
             if (g_order[i]->ns != ns) continue;
             uint64_t v = image_export(g_order[i], sym, &found);
             if (found) return (void *)v;
         }
-        if (handle == RTLD_MAIN_ONLY) return NULL;
         if (g_host->shim_lookup) {
             void *s = g_host->shim_lookup("", sym);
             if (s) return s;
@@ -4210,7 +4318,7 @@ static int exec_in(int ns, const char *path, char *const argv[], char *const env
         p->thread = pthread_self();
         int rc = tl_run_main(p->exe, p->argc, (const char **)p->argv, (const char **)p->envp);
         proc_finish(p, rc & 0xFF);
-        if (!ns) exit(rc);
+        if (!ns) rt_exit(rc);
         pthread_exit(NULL);
     }
     tl_log("the program tried to exec %s (refused, as on iOS)", path ? path : "?");

@@ -64,8 +64,10 @@ typedef struct TlHost {
     void (*image_linked)(TlImage *image);
     /* Retry POSIX file calls that fail with ENOENT after resolving path components case-insensitively (iOS APFS). */
     int case_insensitive_fs;
-    /* Snapshot non-exec segments after fixup so tl_reset_image() can re-run cached images cleanly. */
+    /* Snapshot writable segments after fixup so tl_reset_image() can re-run cached images cleanly. */
     int snapshot_data;
+    /* Defer run_initializers() from tl_load()/tl_reset_image() into tl_run_main() on the guest thread. */
+    int defer_init;
 } TlHost;
 
 /* A region shaped like iOS's (an RX mapping plus an RW alias of the same
@@ -92,6 +94,7 @@ void *tl_main_bundle(void);
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
 /* Number of times tl_run_main() has started this image, and reset of its snapshotted writable segments for reuse. */
 int tl_image_runs(const TlImage *image);
+int tl_image_has_snapshot(const TlImage *image);
 int tl_reset_image(TlImage *image);
 
 /* The libSystem calls through which a program finds and loads code while it runs (dlopen, dlsym, dladdr, dlerror,

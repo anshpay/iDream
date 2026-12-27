@@ -47,9 +47,16 @@
         }
       ],
       "appPermissions": {
-        "entitlements": [],
+        "entitlements": [
+          "com.apple.developer.kernel.increased-memory-limit",
+          "com.apple.developer.kernel.extended-virtual-addressing",
+          "get-task-allow"
+        ],
         "privacy": {
-          "NSLocalNetworkUsageDescription": "iDream needs Local Network access to pair with this device and enable computer-free JIT acceleration."
+          "NSCameraUsageDescription": "iDream uses the front camera to forward video into your virtual Mac and can also intercept volume buttons as mouse clicks.",
+          "NSLocalNetworkUsageDescription": "iDream needs Local Network access to pair with this device and enable computer-free JIT acceleration.",
+          "NSLocationWhenInUseUsageDescription": "iDream needs Location access to forward your iPad GPS coordinates to Find My and Maps in your virtual Mac.",
+          "NSMicrophoneUsageDescription": "iDream needs Microphone access to pass live audio input into your virtual Mac."
         }
       }
     }
