@@ -1,0 +1,40 @@
+{
+  "name": "iDream (A12Z CI Fork)",
+  "identifier": "com.anshpay.idream.sidestore",
+  "subtitle": "Native ARM64 macOS runner & USB CIWorker for iPad",
+  "description": "Direct SideStore feed for anshpay/iDream builds with USB CIWorker (127.0.0.1:2727) and A12Z ARMv8.3 translation layer support.",
+  "sourceURL": "https://raw.githubusercontent.com/anshpay/iDream/main/sidestore-source.json",
+  "iconURL": "https://raw.githubusercontent.com/anshpay/iDream/main/ios/Henge/AppIcon.icon/Assets/l0.png",
+  "website": "https://github.com/anshpay/iDream",
+  "tintColor": "#2563EB",
+  "apps": [
+    {
+      "name": "iDream",
+      "bundleIdentifier": "com.henge.app",
+      "developerName": "anshpay (iDream Fork)",
+      "subtitle": "Run macOS ARM64 binaries & USB CI worker on iPad",
+      "localizedDescription": "iDream fork with A12Z ARMv8.3 static rewriter and USB-only HTTP/1.1 CIWorker (127.0.0.1:2727) for native GitHub Actions ARM64 macOS CI.",
+      "iconURL": "https://raw.githubusercontent.com/anshpay/iDream/main/ios/Henge/AppIcon.icon/Assets/l0.png",
+      "tintColor": "#2563EB",
+      "category": "developer",
+      "versions": [
+        {
+          "version": "0.0.5",
+          "buildVersion": "283",
+          "date": "2026-12-27T13:47:00Z",
+          "localizedDescription": "Adds USB-only HTTP/1.1 CIWorker (127.0.0.1:2727) and persistent 512 MiB JIT bump arena for multi-run native ARM64 macOS CI on A12Z.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.5/iDream-v0.0.5-build283.ipa",
+          "size": 17240591,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "iDream needs Local Network access to pair with this device and enable computer-free JIT acceleration."
+        }
+      }
+    }
+  ],
+  "news": []
+}
