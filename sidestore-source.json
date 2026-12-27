@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.13",
+          "buildVersion": "310",
+          "date": "2026-12-27T18:54:00Z",
+          "localizedDescription": "C2 Round 3 production hardening: supervised ci_joiner_thread enforcing execution deadline through post-TLS kernel thread exit, checked stdio/cwd restoration, retained Mach thread-port quiescence registry, consistent tl_runtime_lookup across RTLD_* dlsym paths, stack-local TlVisitSet eliminating sticky visiting flags and diamond missing-symbol overcounting, cached dlopen root tracking, unified VM teardown releasing JIT owner, and platform-independent henge-jit-owner.c verified across native Mac test targets.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.13/iDream-v0.0.13-build310.ipa",
+          "size": 17288078,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.12",
           "buildVersion": "304",
           "date": "2026-12-27T18:11:00Z",
