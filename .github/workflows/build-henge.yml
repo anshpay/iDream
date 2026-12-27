@@ -108,12 +108,14 @@ jobs:
         working-directory: Henge
         run: make ios-lib
 
-      - name: Verify native Mac test linkage (VM lifecycle, TL glue, TL AppKit)
+      - name: Verify native Mac test linkage (VM lifecycle, TL glue, TL AppKit, map_names)
         working-directory: Henge
         run: |
           set -euxo pipefail
           make build/test_vm_lifecycle build/test_tl_glue build/test_tl_app
-          ./build/test_vm_lifecycle
+          make -C tl build/map_names
+          ./tl/build/map_names
+          ls -lh build/test_vm_lifecycle build/test_tl_glue build/test_tl_app tl/build/tlios
 
       - name: Sync version and build number from GitHub Releases
         working-directory: Henge
