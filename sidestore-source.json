@@ -19,10 +19,19 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.8",
+          "buildVersion": "293",
+          "date": "2026-12-27T15:58:00Z",
+          "localizedDescription": "Hardens CIWorker & tl_loader: per-device Bearer auth (Documents/CI/.token), CSRF Origin/Content-Type checks, canonicalized path containment, opt-in Settings toggle + .enabled marker, deep-copied argv/envp, deferred initializers on guest thread, isolated per-run env shims, separate stdout/stderr with bounded 4 MiB FileHandle reads, sub-second st_mtimespec reload with image cleanup (unchanged cached binaries reuse JIT with 0 extra bytes; updated binaries allocate new JIT pages), no_processes=1 + rt_exit in exec_in, cross-mode JIT guard, tri-state HTTP parser with 15s timeout, and atomic JIT prewarm publication.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.8/iDream-v0.0.8-build293.ipa",
+          "size": 17266581,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.7",
           "buildVersion": "289",
           "date": "2026-12-27T15:23:00Z",
-          "localizedDescription": "Snapshots and resets writable Mach-O segments on cached re-run (0 extra JIT bytes, clean Rust/C globals), guards stdin/stdout/stderr against fclose(), resets getopt & applies/restores env, makes /health lock-free, resolves /Documents args, and recovers NWListener after backgrounding.",
+          "localizedDescription": "Snapshots and resets writable Mach-O segments on cached re-run (unchanged binaries reuse JIT; updated binaries allocate new JIT pages), guards stdin/stdout/stderr against fclose(), resets getopt & applies/restores env, makes /health lock-free, resolves /Documents args, and recovers NWListener after backgrounding.",
           "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.7/iDream-v0.0.7-build289.ipa",
           "size": 17245791,
           "minOSVersion": "17.0"
