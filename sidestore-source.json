@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.16",
+          "buildVersion": "316",
+          "date": "2026-12-27T19:56:00Z",
+          "localizedDescription": "Records dynamically loaded libraries as active before running constructors, pins active main executable during execution, and scales mutable lock drain wait on transport timeout.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.16/iDream-v0.0.16-build316.ipa",
+          "size": 17288421,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.15",
           "buildVersion": "314",
           "date": "2026-12-27T19:35:00Z",
