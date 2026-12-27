@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.6",
+          "buildVersion": "286",
+          "date": "2026-12-27T14:34:00Z",
+          "localizedDescription": "Fixes ns=0 exit() termination in tl_loader, updates argv/envp on every multi-run, adds stdin redirection, mtime reload, 4 MiB UTF-8-safe output capture, and /health telemetry.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.6/iDream-v0.0.6-build286.ipa",
+          "size": 17244054,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.5",
           "buildVersion": "283",
           "date": "2026-12-27T13:47:00Z",
