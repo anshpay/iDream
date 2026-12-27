@@ -113,6 +113,8 @@ static char **g_main_owned;
 static int g_main_nowned;
 static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
+static TlImage *g_active_dlopen[128]; /* ns == 0 libraries dynamically opened during the current run */
+static int g_nactive_dlopen;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- messages ---- */
@@ -2786,15 +2788,43 @@ static void detach_and_release_image(TlImage *old) {
     free(old);
 }
 
+static int image_file_matches(const TlImage *im) {
+    struct stat st;
+    if (stat(im->path, &st) != 0) return 0;
+    return im->file_mtimespec.tv_sec == st.st_mtimespec.tv_sec &&
+           im->file_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec &&
+           im->maplen == (size_t)st.st_size;
+}
+
+static int image_tree_fresh_rec(TlImage *im, TlVisitSet *vs) {
+    if (!visit_mark(vs, im)) return 1;
+    if (!image_file_matches(im)) return 0;
+    for (int i = 0; i < im->ndeps; i++) {
+        if (im->deps[i].tl && !image_tree_fresh_rec(im->deps[i].tl, vs)) return 0;
+    }
+    return 1;
+}
+
+static void detach_stale_deps_rec(TlImage *im, TlVisitSet *vs) {
+    if (!visit_mark(vs, im)) return;
+    TlImage *deps[TL_MAX_DEPS];
+    int nd = im->ndeps < TL_MAX_DEPS ? im->ndeps : TL_MAX_DEPS;
+    for (int i = 0; i < nd; i++) deps[i] = im->deps[i].tl;
+    for (int i = 0; i < nd; i++) {
+        if (!deps[i]) continue;
+        detach_stale_deps_rec(deps[i], vs);
+        if (!image_file_matches(deps[i])) detach_and_release_image(deps[i]);
+    }
+}
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     struct stat st;
-    int have_st = (stat(path, &st) == 0);
     TlImage *stale = NULL;
     for (TlImage *im = g_images; im; im = im->next) {
         if (!strcmp(im->path, path) && im->ns == g_loading_ns) {
-            if (!have_st || (im->file_mtimespec.tv_sec == st.st_mtimespec.tv_sec &&
-                             im->file_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec &&
-                             im->maplen == (size_t)st.st_size)) {
+            TlVisitSet vs;
+            vs.count = 0;
+            if (image_tree_fresh_rec(im, &vs)) {
                 if (im->fmh && im->fmh->filetype == MH_EXECUTE) {
                     if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
                     if (im->ns == 0) g_main = im;
@@ -2805,7 +2835,12 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
             break;
         }
     }
-    if (stale) detach_and_release_image(stale);
+    if (stale) {
+        TlVisitSet vs_d;
+        vs_d.count = 0;
+        detach_stale_deps_rec(stale, &vs_d);
+        detach_and_release_image(stale);
+    }
     TlImage *im = calloc(1, sizeof *im);
     im->fd = -1;
     im->ns = g_loading_ns;
@@ -3037,17 +3072,13 @@ int tl_image_is_cached(const char *path) {
     if (!path) return 0;
     char real[PATH_MAX];
     if (!realpath(path, real)) return 0;
-    struct stat st;
-    int have_st = (stat(real, &st) == 0);
     pthread_mutex_lock(&g_lock);
     int cached = 0;
     for (TlImage *im = g_images; im; im = im->next) {
         if (im->ns == 0 && !strcmp(im->path, real)) {
-            if (!have_st || (im->file_mtimespec.tv_sec == st.st_mtimespec.tv_sec &&
-                             im->file_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec &&
-                             im->maplen == (size_t)st.st_size)) {
-                cached = 1;
-            }
+            TlVisitSet vs;
+            vs.count = 0;
+            cached = image_tree_fresh_rec(im, &vs);
             break;
         }
     }
@@ -3061,18 +3092,34 @@ int tl_image_needs_reset(TlImage *im) {
     TlVisitSet vs;
     vs.count = 0;
     int dirty = image_needs_reset_rec(im, &vs);
-    if (!dirty && im->ns == 0) {
-        int n = g_norder;
-        for (int i = 0; i < n; i++) {
-            TlImage *o = g_order[i];
-            if (o && o->ns == 0 && o->dlopened && (o->dirty || o->initialized)) {
-                dirty = 1;
-                break;
+    pthread_mutex_unlock(&g_lock);
+    return dirty;
+}
+
+int tl_reset_all_ns0_dirty(void) {
+    pthread_mutex_lock(&g_lock);
+    int n = g_norder;
+    TlVisitSet vs_check;
+    vs_check.count = 0;
+    for (int i = 0; i < n; i++) {
+        TlImage *o = g_order[i];
+        if (o && o->ns == 0 && (o->dirty || o->initialized || o->run_count > 0)) {
+            if (!image_can_reset_rec(o, &vs_check)) {
+                pthread_mutex_unlock(&g_lock);
+                return 0;
             }
         }
     }
+    TlVisitSet vs_reset;
+    vs_reset.count = 0;
+    for (int i = 0; i < n; i++) {
+        TlImage *o = g_order[i];
+        if (o && o->ns == 0 && (o->dirty || o->initialized || o->run_count > 0)) {
+            reset_image_rec(o, &vs_reset);
+        }
+    }
     pthread_mutex_unlock(&g_lock);
-    return dirty;
+    return 1;
 }
 
 int tl_image_can_reset(TlImage *im) {
@@ -3190,6 +3237,9 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
         g_main_envp = (char **)(v + argc + 1);
         g_main = exe;
         g_ns_main[0] = exe;
+        pthread_mutex_lock(&g_lock);
+        g_nactive_dlopen = 0;
+        pthread_mutex_unlock(&g_lock);
     }
     exe->dirty = 1;
     exe->run_count++;
@@ -3275,6 +3325,18 @@ static int is_system_path(const char *p) {
     return !strncmp(p, "/usr/lib/", 9) || !strncmp(p, "/System/", 8);
 }
 
+static void record_active_dlopen(TlImage *im) {
+    if (!im || im->ns != 0) return;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_nactive_dlopen; i++) {
+        if (g_active_dlopen[i] == im) { pthread_mutex_unlock(&g_lock); return; }
+    }
+    if (g_nactive_dlopen < (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
+        g_active_dlopen[g_nactive_dlopen++] = im;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void *rt_dlopen(const char *path, int mode) {
     int ns = ns_of(__builtin_return_address(0));
     TlImage *exe = main_of(ns);
@@ -3298,6 +3360,7 @@ static void *rt_dlopen(const char *path, int mode) {
             char err[1024] = "";
             TlImage *im = load_library_in(path, ns, err, sizeof err);
             if (!im) { rt_set_dlerror("%s", err); tl_log("dlopen %s: %s", path, err); return NULL; }
+            record_active_dlopen(im);
             if (g_host->verbose || cp_trace) tl_log("dlopen %s: loaded here (namespace %d)", path, ns);
             return im;
         }
@@ -3310,6 +3373,7 @@ static void *rt_dlopen(const char *path, int mode) {
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: beside %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);
                 if (!im) rt_set_dlerror("%s", err);
+                else record_active_dlopen(im);
                 return im;
             }
             snprintf(beside, sizeof beside, "%s/../Frameworks/%s", exe->dir, path);
@@ -3318,6 +3382,7 @@ static void *rt_dlopen(const char *path, int mode) {
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: fw %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);
                 if (!im) rt_set_dlerror("%s", err);
+                else record_active_dlopen(im);
                 return im;
             }
         }
@@ -3351,6 +3416,19 @@ static uint64_t image_lookup_deep(TlImage *im, const char *sym, int *found) {
     for (int i = 0; i < im->ndeps; i++) {
         v = resolve_in_dep(im, i + 1, sym, found);
         if (*found) return v;
+    }
+    return 0;
+}
+
+static uint64_t image_lookup_graph_rec(TlImage *im, const char *sym, int *found, TlVisitSet *vs) {
+    if (!visit_mark(vs, im)) return 0;
+    uint64_t v = image_export(im, sym, found);
+    if (*found) return v;
+    for (int i = 0; i < im->ndeps; i++) {
+        if (im->deps[i].tl) {
+            v = image_lookup_graph_rec(im->deps[i].tl, sym, found, vs);
+            if (*found) return v;
+        }
     }
     return 0;
 }
@@ -3392,10 +3470,28 @@ static void *rt_dlsym(void *handle, const char *name) {
             return NULL;
         }
         int n = g_norder;
-        for (int i = 0; i < n; i++) {
-            if (g_order[i]->ns != ns) continue;
-            uint64_t v = image_export(g_order[i], sym, &found);
+        if (ns == 0 && g_main) {
+            TlVisitSet vs;
+            vs.count = 0;
+            uint64_t v = image_lookup_graph_rec(g_main, sym, &found, &vs);
             if (found) return (void *)v;
+            TlImage *dls[128];
+            int ndl = 0;
+            pthread_mutex_lock(&g_lock);
+            ndl = g_nactive_dlopen;
+            if (ndl > 128) ndl = 128;
+            for (int i = 0; i < ndl; i++) dls[i] = g_active_dlopen[i];
+            pthread_mutex_unlock(&g_lock);
+            for (int i = 0; i < ndl; i++) {
+                v = image_lookup_graph_rec(dls[i], sym, &found, &vs);
+                if (found) return (void *)v;
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                if (g_order[i]->ns != ns) continue;
+                uint64_t v = image_export(g_order[i], sym, &found);
+                if (found) return (void *)v;
+            }
         }
         if (g_host->shim_lookup) {
             void *s = g_host->shim_lookup("", sym);

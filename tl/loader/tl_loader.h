@@ -102,6 +102,7 @@ int tl_image_has_snapshot(const TlImage *image);
 int tl_image_needs_reset(TlImage *image);
 int tl_image_can_reset(TlImage *image);
 int tl_reset_image(TlImage *image);
+int tl_reset_all_ns0_dirty(void);
 int tl_image_is_cached(const char *path);
 int tl_image_missing_count(TlImage *image);
 
