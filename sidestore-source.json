@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.12",
+          "buildVersion": "304",
+          "date": "2026-12-27T18:11:00Z",
+          "localizedDescription": "C2 Round 2 production hardening: bounded pipe capture drain under execution deadline with safe stdio/cwd restoration, TLS-destructor-aware guest thread teardown and rt_dlsym host-handle shimming, pre-constructor dirty tracking across shared/dlopened deps, JIT arena admission reserve with missing-stub failure propagation and post-run accounting, per-image missing_symbols_bound, strict legacy .enabled removal, epoch rotation on pruning, jit_owner health readiness, race-free listener restart, and strict RFC 7230 HTTP/1.x parsing.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.12/iDream-v0.0.12-build304.ipa",
+          "size": 17287636,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.11",
           "buildVersion": "301",
           "date": "2026-12-27T17:43:00Z",
