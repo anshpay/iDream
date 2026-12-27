@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.11",
+          "buildVersion": "301",
+          "date": "2026-12-27T17:43:00Z",
+          "localizedDescription": "C2 production hardening: atomic JIT ownership across VM/AppKit/CLI/CI, bounded 4 MiB pipe capture (zero disk capture files), guest thread tracking and quiescence fencing, strict recursive snapshot_reset eligibility, fail-closed missing-symbol hook (exit 127), Library/Application Support/CIWorker credential separation with non-secret cache_epoch, bounded connections/queue/buffers, generation-fenced stop, and strict HTTP/1.1 framing.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.11/iDream-v0.0.11-build301.ipa",
+          "size": 17283208,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.10",
           "buildVersion": "298",
           "date": "2026-12-27T16:59:00Z",
