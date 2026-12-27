@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.15",
+          "buildVersion": "314",
+          "date": "2026-12-27T19:35:00Z",
+          "localizedDescription": "C2 Round 5 production hardening: graph-scoped flat/weak import resolution, pinned active dlopen images preventing replacement UAF, child-published main guest tid before guest entry, parent-first dependency-safe stale image eviction, require_snapshot pre-init rejection of ObjC/>64MiB images, deferred chdir + bounded partial-drainer rollback, fail-closed cross-user mutable lock with transport-timeout idle drain, and reserved /Documents/CI/immutable/ namespace.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.15/iDream-v0.0.15-build314.ipa",
+          "size": 17288651,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.14",
           "buildVersion": "312",
           "date": "2026-12-27T19:15:00Z",
