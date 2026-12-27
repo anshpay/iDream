@@ -75,7 +75,10 @@ struct TlImage {
     uint8_t *clean_segs[TL_MAX_SEGS];
     uint64_t clean_sizes[TL_MAX_SEGS];
     int has_clean_snap;
+    int dirty;
+    int dlopened;
     int run_count;
+    int missing_count;
     TlImage *next;
 };
 
@@ -228,11 +231,20 @@ static uint64_t tl_missing_called(TlMissing *m) {
 /* ldr x0, record; ldr x16, handler; br x16; nop; then the two literals. */
 static uint64_t missing_stub(const char *name) {
     char *copy = strdup(name);
-    if (g_nmissing < (int)(sizeof g_missing / sizeof *g_missing)) g_missing[g_nmissing++] = copy;
     TlMissing *rec = calloc(1, sizeof *rec);
-    rec->name = copy;
+    if (!copy || !rec) {
+        free(copy);
+        free(rec);
+        return 0;
+    }
     uint32_t *p = stub_alloc(32);
-    if (!p) return 0;
+    if (!p) {
+        free(copy);
+        free(rec);
+        return 0;
+    }
+    if (g_nmissing < (int)(sizeof g_missing / sizeof *g_missing)) g_missing[g_nmissing++] = copy;
+    rec->name = copy;
     uint32_t code[8];
     code[0] = 0x58000000u | (4u << 5) | 0;  /* ldr x0, [pc + 16] -> code[4..5] */
     code[1] = 0x58000000u | (5u << 5) | 16; /* ldr x16, [pc + 20] -> code[6..7] */
@@ -2183,11 +2195,18 @@ static int resolve_import(TlImage *im, int ordinal, const char *sym, int weak, u
         uint64_t data = g_bind_kind == 2 ? tl_missing_data_any(sym) : tl_missing_data(sym); /* tl_stubs.m */
         if (data) {
             if (g_nmissing < (int)(sizeof g_missing / sizeof *g_missing)) g_missing[g_nmissing++] = strdup(sym);
+            im->missing_count++;
             *out = data;
             return 0;
         }
     }
-    *out = missing_stub(sym);
+    uint64_t stub = missing_stub(sym);
+    if (!stub) {
+        set_err(err, errlen, "%s: JIT arena exhausted allocating missing-symbol stub for %s", im->path, sym);
+        return -1;
+    }
+    im->missing_count++;
+    *out = stub;
     return 0;
 }
 
@@ -2662,6 +2681,7 @@ static void run_initializers(TlImage *im) {
         if (im->deps[i].tl) run_initializers(im->deps[i].tl);
     im->visiting = 0;
     if (im->initialized) return;
+    im->dirty = 1;
     im->initialized = 1;
     if (has_objc(im)) {
         void (*load)(const char *, const void *) = dlsym(RTLD_DEFAULT, "_objc_load_image");
@@ -2901,7 +2921,11 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
                 if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
                 total += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
             }
-            if (total == 0 || total > (64u << 20)) continue;
+            if (total == 0) {
+                im->has_clean_snap = 1;
+                continue;
+            }
+            if (total > (64u << 20)) continue;
             int ok = 1;
             for (int s = 0; s < im->nsegs; s++) {
                 TlSeg *g = &im->segs[s];
@@ -2924,6 +2948,9 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
             }
         }
     }
+    if (!allow_defer && ns == 0) {
+        for (int i = 0; i < n; i++) batch[i]->dlopened = 1;
+    }
     int defer = allow_defer && g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
     if (!defer) run_initializers(exe);
@@ -2943,8 +2970,20 @@ static void reset_image_rec(TlImage *im) {
             }
         }
         im->initialized = 0;
+        im->dirty = 0;
     }
     im->visiting = 0;
+}
+
+static int image_needs_reset_rec(TlImage *im) {
+    if (!im || im->visiting) return 0;
+    im->visiting = 1;
+    int dirty = (im->dirty || im->initialized || im->run_count > 0) ? 1 : 0;
+    for (int i = 0; !dirty && i < im->ndeps; i++) {
+        if (im->deps[i].tl && image_needs_reset_rec(im->deps[i].tl)) dirty = 1;
+    }
+    im->visiting = 0;
+    return dirty;
 }
 
 static int image_can_reset_rec(TlImage *im) {
@@ -2959,13 +2998,82 @@ static int image_can_reset_rec(TlImage *im) {
     return ok;
 }
 
+static int image_missing_rec(TlImage *im) {
+    if (!im || im->visiting) return 0;
+    im->visiting = 1;
+    int count = im->missing_count;
+    for (int i = 0; i < im->ndeps; i++) {
+        if (im->deps[i].tl) count += image_missing_rec(im->deps[i].tl);
+    }
+    im->visiting = 0;
+    return count;
+}
+
 int tl_image_runs(const TlImage *im) { return im ? im->run_count : 0; }
 int tl_image_has_snapshot(const TlImage *im) { return im ? im->has_clean_snap : 0; }
+
+int tl_image_missing_count(TlImage *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_lock);
+    int n = image_missing_rec(im);
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+int tl_image_is_cached(const char *path) {
+    if (!path) return 0;
+    char real[PATH_MAX];
+    if (!realpath(path, real)) return 0;
+    struct stat st;
+    int have_st = (stat(real, &st) == 0);
+    pthread_mutex_lock(&g_lock);
+    int cached = 0;
+    for (TlImage *im = g_images; im; im = im->next) {
+        if (im->ns == 0 && !strcmp(im->path, real)) {
+            if (!have_st || (im->file_mtimespec.tv_sec == st.st_mtimespec.tv_sec &&
+                             im->file_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec &&
+                             im->maplen == (size_t)st.st_size)) {
+                cached = 1;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return cached;
+}
+
+int tl_image_needs_reset(TlImage *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_lock);
+    int dirty = image_needs_reset_rec(im);
+    if (!dirty && im->ns == 0) {
+        int n = g_norder;
+        for (int i = 0; i < n; i++) {
+            TlImage *o = g_order[i];
+            if (o && o->ns == 0 && o->dlopened && (o->dirty || o->initialized)) {
+                dirty = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return dirty;
+}
 
 int tl_image_can_reset(TlImage *im) {
     if (!im) return 0;
     pthread_mutex_lock(&g_lock);
     int ok = image_can_reset_rec(im);
+    if (ok && im->ns == 0) {
+        int n = g_norder;
+        for (int i = 0; i < n; i++) {
+            TlImage *o = g_order[i];
+            if (o && o->ns == 0 && o->dlopened && (o->dirty || o->initialized) && !image_can_reset_rec(o)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_lock);
     return ok;
 }
@@ -2973,11 +3081,30 @@ int tl_image_can_reset(TlImage *im) {
 int tl_reset_image(TlImage *im) {
     if (!im) return 0;
     pthread_mutex_lock(&g_lock);
-    if (!image_can_reset_rec(im)) {
+    int ok = image_can_reset_rec(im);
+    int n = g_norder;
+    if (ok && im->ns == 0) {
+        for (int i = 0; i < n; i++) {
+            TlImage *o = g_order[i];
+            if (o && o->ns == 0 && o->dlopened && (o->dirty || o->initialized) && !image_can_reset_rec(o)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (!ok) {
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
     reset_image_rec(im);
+    if (im->ns == 0) {
+        for (int i = 0; i < n; i++) {
+            TlImage *o = g_order[i];
+            if (o && o->ns == 0 && o->dlopened && (o->dirty || o->initialized)) {
+                reset_image_rec(o);
+            }
+        }
+    }
     int defer = g_host ? g_host->defer_init : 0;
     pthread_mutex_unlock(&g_lock);
     if (!defer) run_initializers(im);
@@ -3043,8 +3170,9 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
         g_main = exe;
         g_ns_main[0] = exe;
     }
-    if (g_host && g_host->defer_init) run_initializers(exe);
+    exe->dirty = 1;
     exe->run_count++;
+    if (g_host && g_host->defer_init) run_initializers(exe);
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
     if (exe->ns != 0) {
@@ -3272,7 +3400,15 @@ static void *rt_dlsym(void *handle, const char *name) {
         if (t0) tl_log("  ... %s in %.1f ms", v ? "found" : "not found", ((double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
         return v;
     }
-    return dlsym(handle, name);
+    void *real = dlsym(handle, name);
+    if (!real) return NULL;
+    void *rt = tl_runtime_lookup(sym);
+    if (rt) return rt;
+    if (g_host && g_host->shim_lookup) {
+        void *s = g_host->shim_lookup("", sym);
+        if (s) return s;
+    }
+    return real;
 }
 
 static int rt_dladdr(const void *addr, Dl_info *info) {

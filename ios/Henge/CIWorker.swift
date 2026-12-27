@@ -59,10 +59,6 @@ final class CIWorker: ObservableObject {
         supportRootURL.appendingPathComponent(".enabled")
     }
 
-    private var legacyEnabledMarkerURL: URL {
-        ciRootURL.appendingPathComponent(".enabled")
-    }
-
     private var tokenFileURL: URL {
         supportRootURL.appendingPathComponent(".token")
     }
@@ -73,8 +69,7 @@ final class CIWorker: ObservableObject {
 
     var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: Self.enabledKey) ||
-            FileManager.default.fileExists(atPath: enabledMarkerURL.path) ||
-            FileManager.default.fileExists(atPath: legacyEnabledMarkerURL.path)
+            FileManager.default.fileExists(atPath: enabledMarkerURL.path)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -88,7 +83,7 @@ final class CIWorker: ObservableObject {
             startIfEnabled()
         } else {
             try? FileManager.default.removeItem(at: enabledMarkerURL)
-            try? FileManager.default.removeItem(at: legacyEnabledMarkerURL)
+            try? FileManager.default.removeItem(at: ciRootURL.appendingPathComponent(".enabled"))
             stop()
         }
     }
@@ -105,9 +100,11 @@ final class CIWorker: ObservableObject {
         start()
     }
 
-    private func pruneStaleCIFiles() {
+    /// Returns true if any CI bin/work file was pruned (signals hosts via epoch rotation).
+    private func pruneStaleCIFiles() -> Bool {
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-24 * 3600)
+        var prunedCI = false
         // Remove any leftover temp stdin/capture files from prior launches/timeouts.
         let tmpDir = fm.temporaryDirectory
         if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
@@ -117,14 +114,15 @@ final class CIWorker: ObservableObject {
                 try? fm.removeItem(at: url)
             }
         }
-        // Clean legacy token file out of Documents/CI if present from earlier builds.
+        // Clean legacy token and opt-in marker out of Documents/CI if present from earlier builds.
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".token"))
+        try? fm.removeItem(at: ciRootURL.appendingPathComponent(".enabled"))
         let workDir = ciRootURL.appendingPathComponent("work", isDirectory: true)
         if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
             for url in items {
                 if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                    mtime < cutoff {
-                    try? fm.removeItem(at: url)
+                    if (try? fm.removeItem(at: url)) != nil { prunedCI = true }
                 }
             }
         }
@@ -137,67 +135,72 @@ final class CIWorker: ObservableObject {
                 return a > b
             }
             for old in sorted.dropFirst(24) {
-                try? fm.removeItem(at: old)
+                if (try? fm.removeItem(at: old)) != nil { prunedCI = true }
             }
         }
+        return prunedCI
     }
 
     func start() {
         queue.async {
             self.shouldRun = true
-            guard !self.started else { return }
-            self.started = true
-            self.runGeneration &+= 1
-            let gen = self.runGeneration
-            self.authToken = self.loadOrCreateAuthToken()
-            self.cacheEpoch = self.loadOrCreateCacheEpoch()
-            self.pruneStaleCIFiles()
-            DispatchQueue.main.async {
-                UIApplication.shared.isIdleTimerDisabled = true
-            }
-            do {
-                let params = NWParameters.tcp
-                params.requiredLocalEndpoint = NWEndpoint.hostPort(
-                    host: .ipv4(.loopback),
-                    port: NWEndpoint.Port(rawValue: Self.port)!
-                )
-                let listener = try NWListener(using: params)
-                listener.stateUpdateHandler = { [weak self, weak listener] state in
-                    guard let self, let listener, self.listener === listener else { return }
-                    switch state {
-                    case .ready:
-                        HengeLog.log("ci", "CI worker listening on 127.0.0.1:\(Self.port)")
-                        DispatchQueue.main.async { self.isListening = true }
-                    case .failed(let err):
-                        HengeLog.log("ci", "CI worker listener failed: \(err)")
-                        listener.cancel()
-                        self.listener = nil
-                        self.started = false
-                        DispatchQueue.main.async { self.isListening = false }
-                        if self.shouldRun && self.runGeneration == gen {
-                            self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                                guard let self, self.shouldRun, self.runGeneration == gen, !self.started else { return }
-                                self.start()
-                            }
+            self.startLocked()
+        }
+    }
+
+    private func startLocked() {
+        guard self.shouldRun, !self.started else { return }
+        self.started = true
+        self.runGeneration &+= 1
+        let gen = self.runGeneration
+        self.authToken = self.loadOrCreateAuthToken()
+        let pruned = self.pruneStaleCIFiles()
+        self.cacheEpoch = self.loadOrCreateCacheEpoch(forceRotate: pruned)
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        do {
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: .ipv4(.loopback),
+                port: NWEndpoint.Port(rawValue: Self.port)!
+            )
+            let listener = try NWListener(using: params)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                switch state {
+                case .ready:
+                    HengeLog.log("ci", "CI worker listening on 127.0.0.1:\(Self.port)")
+                    DispatchQueue.main.async { self.isListening = true }
+                case .failed(let err):
+                    HengeLog.log("ci", "CI worker listener failed: \(err)")
+                    listener.cancel()
+                    self.listener = nil
+                    self.started = false
+                    DispatchQueue.main.async { self.isListening = false }
+                    if self.shouldRun && self.runGeneration == gen {
+                        self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            guard let self, self.shouldRun, self.runGeneration == gen, !self.started else { return }
+                            self.startLocked()
                         }
-                    case .cancelled:
-                        self.listener = nil
-                        self.started = false
-                        DispatchQueue.main.async { self.isListening = false }
-                    default:
-                        break
                     }
+                case .cancelled:
+                    self.listener = nil
+                    self.started = false
+                    DispatchQueue.main.async { self.isListening = false }
+                default:
+                    break
                 }
-                listener.newConnectionHandler = { [weak self] conn in
-                    self?.handle(conn, generation: gen)
-                }
-                listener.start(queue: self.queue)
-                self.listener = listener
-            } catch {
-                HengeLog.log("ci", "CI worker failed to start: \(error)")
-                self.started = false
-                DispatchQueue.main.async { self.isListening = false }
             }
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.handle(conn, generation: gen)
+            }
+            listener.start(queue: self.queue)
+            self.listener = listener
+        } catch {
+            HengeLog.log("ci", "CI worker failed to start: \(error)")
+            self.started = false
+            DispatchQueue.main.async { self.isListening = false }
         }
     }
 
@@ -255,10 +258,11 @@ final class CIWorker: ObservableObject {
         return token
     }
 
-    private func loadOrCreateCacheEpoch() -> String {
+    private func loadOrCreateCacheEpoch(forceRotate: Bool = false) -> String {
         let fm = FileManager.default
         try? fm.createDirectory(at: supportRootURL, withIntermediateDirectories: true)
-        if let existing = try? String(contentsOf: epochFileURL, encoding: .utf8)
+        if !forceRotate,
+           let existing = try? String(contentsOf: epochFileURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            existing.count >= 16 {
             return existing
@@ -403,12 +407,13 @@ final class CIWorker: ObservableObject {
         }
         let lines = headerStr.components(separatedBy: "\r\n")
         guard let first = lines.first else { return .invalid(400, "Empty request line") }
-        let parts = first.split(separator: " ")
-        guard parts.count == 3, parts[2].hasPrefix("HTTP/1.") else {
+        let parts = first.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0" else {
             return .invalid(400, "Malformed request line")
         }
         let method = String(parts[0])
         let path = String(parts[1])
+        let httpVersion = String(parts[2])
         if method != "GET" && method != "POST" {
             return .invalid(405, "Method not allowed")
         }
@@ -420,13 +425,19 @@ final class CIWorker: ObservableObject {
             guard !line.isEmpty, let colon = line.firstIndex(of: ":") else {
                 return .invalid(400, "Malformed HTTP header line")
             }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let rawKey = line[..<colon]
+            guard !rawKey.isEmpty, rawKey.allSatisfy(Self.isHTTPTokenChar) else {
+                return .invalid(400, "Invalid HTTP header name")
+            }
+            let key = String(rawKey).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty else { return .invalid(400, "Empty HTTP header name") }
             if singleValueHeaders.contains(key) && headers[key] != nil {
                 return .invalid(400, "Duplicate \(key) header")
             }
             headers[key] = val
+        }
+        if httpVersion == "HTTP/1.1" && headers["host"] == nil {
+            return .invalid(400, "Missing Host header")
         }
         if headers["origin"] != nil {
             return .invalid(403, "Cross-origin requests are forbidden")
@@ -452,6 +463,19 @@ final class CIWorker: ObservableObject {
         }
         let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
         return .valid(HTTPRequest(method: method, path: path, headers: headers, body: body))
+    }
+
+    private static func isHTTPTokenChar(_ c: Character) -> Bool {
+        guard let ascii = c.asciiValue else { return false }
+        if (ascii >= 0x30 && ascii <= 0x39) || (ascii >= 0x41 && ascii <= 0x5A) || (ascii >= 0x61 && ascii <= 0x7A) {
+            return true
+        }
+        switch ascii {
+        case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:
+            return true
+        default:
+            return false
+        }
     }
 
     private func sendJSON(_ status: Int, _ obj: [String: Any], on conn: NWConnection, connID: ObjectIdentifier? = nil) {
@@ -544,12 +568,14 @@ final class CIWorker: ObservableObject {
             let jitUsed = Int(henge_tl_ci_jit_used())
             let jitTotal = Int(henge_tl_ci_jit_total())
             let jitRemaining = max(0, jitTotal - jitUsed)
-            let jitReady = jitTotal > 0 && (JITBootstrap.prewarmed || JITBootstrap.isLive)
+            let jitAvailable = henge_tl_ci_jit_available() != 0
+            let jitOwner = henge_tl_ci_jit_owner_name().map { String(cString: $0) } ?? "unknown"
+            let jitReady = jitTotal > 0 && jitAvailable && (JITBootstrap.prewarmed || JITBootstrap.isLive)
             let wedged = henge_tl_ci_wedged() != 0
             let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
             let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? ""
             var payload: [String: Any] = [
-                "ok": !wedged,
+                "ok": !wedged && jitAvailable,
                 "wedged": wedged,
                 "auth_required": true,
                 "cache_epoch": cacheEpoch,
@@ -558,6 +584,7 @@ final class CIWorker: ObservableObject {
                 "build": build,
                 "uptime_sec": Int(CFAbsoluteTimeGetCurrent() - startTime),
                 "jit_ready": jitReady,
+                "jit_owner": jitOwner,
                 "jit_used_bytes": jitUsed,
                 "jit_total_bytes": jitTotal,
                 "jit_remaining_bytes": jitRemaining,
@@ -570,7 +597,7 @@ final class CIWorker: ObservableObject {
             if isAuthorized(req.headers) {
                 payload["documents"] = docsURL.path
             }
-            sendJSON(wedged ? 503 : 200, payload, on: conn, connID: connID)
+            sendJSON((wedged || !jitAvailable) ? 503 : 200, payload, on: conn, connID: connID)
             return
         }
         if req.method == "POST" && route == "/run" {
@@ -585,6 +612,11 @@ final class CIWorker: ObservableObject {
             }
             if henge_tl_ci_wedged() != 0 {
                 sendJSON(503, ["ok": false, "wedged": true, "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"], on: conn, connID: connID)
+                return
+            }
+            if henge_tl_ci_jit_available() == 0 {
+                let owner = henge_tl_ci_jit_owner_name().map { String(cString: $0) } ?? "other"
+                sendJSON(503, ["ok": false, "jit_owner": owner, "error": "JIT region is currently owned by \(owner); relaunch iDream for CI"], on: conn, connID: connID)
                 return
             }
             if henge_tl_ci_jit_total() == 0 || !(JITBootstrap.prewarmed || JITBootstrap.isLive) {
@@ -751,7 +783,8 @@ final class CIWorker: ObservableObject {
                 let jitTotal = Int(henge_tl_ci_jit_total())
                 let jitRemaining = max(0, jitTotal - jitUsed)
                 let wedged = henge_tl_ci_wedged() != 0
-                let status = (rc == -2) ? 504 : 200
+                let arenaExhausted = (rc == -3)
+                let status = (rc == -2) ? 504 : (arenaExhausted ? 503 : 200)
                 let outTrunc = capture.stdout_total > capture.stdout_captured
                 let errTrunc = capture.stderr_total > capture.stderr_captured
 
@@ -770,6 +803,7 @@ final class CIWorker: ObservableObject {
                     "missing_symbols_bound": Int(capture.missing_bound),
                     "missing_symbol_called": missingCalled,
                     "wedged": wedged,
+                    "arena_exhausted": arenaExhausted,
                     "error": errText,
                     "jobs_run": Int(henge_tl_ci_jobs_run()),
                     "jit_used_bytes": jitUsed,

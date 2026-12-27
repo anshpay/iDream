@@ -36,7 +36,8 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
 /* Multi-run CI execution: runs an arm64 macOS Mach-O executable with custom argv/envp/cwd inside a persistent
    JIT arena (no_processes + defer_init + fail-closed missing-symbol stubs + recursive snapshot reset), capturing
    stdout and stderr through bounded OS pipes (zero disk capture files). Returns 0..255 guest exit code, -1 on
-   setup/load/reset error, -2 on timeout or orphaned guest threads (sets henge_tl_ci_wedged() == 1). */
+   setup/load/reset error, -2 on timeout/orphaned threads/hung pipe EOF (sets henge_tl_ci_wedged() == 1),
+   or -3 when JIT arena headroom is below the admission reserve. */
 typedef struct HengeCiCapture {
     uint8_t *stdout_buf;
     size_t   stdout_cap;
@@ -61,6 +62,8 @@ int henge_tl_run_ci(const char *path,
                     char *err, size_t errlen);
 size_t henge_tl_ci_jit_used(void);
 size_t henge_tl_ci_jit_total(void);
+int henge_tl_ci_jit_available(void);
+const char *henge_tl_ci_jit_owner_name(void);
 int henge_tl_ci_jobs_run(void);
 int henge_tl_ci_in_flight(void);
 int henge_tl_ci_wedged(void);

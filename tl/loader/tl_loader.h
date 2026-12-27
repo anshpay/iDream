@@ -96,11 +96,14 @@ void tl_adopt_ns_bundle(int ns, const char *app_path);
 void *tl_main_bundle(void);
 /* Calls the executable's main. */
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
-/* Number of times tl_run_main() has started this image, and reset of its snapshotted writable segments for reuse. */
+/* Number of times tl_run_main() has started this image, dirty/reset state, and per-image missing-symbol count. */
 int tl_image_runs(const TlImage *image);
 int tl_image_has_snapshot(const TlImage *image);
+int tl_image_needs_reset(TlImage *image);
 int tl_image_can_reset(TlImage *image);
 int tl_reset_image(TlImage *image);
+int tl_image_is_cached(const char *path);
+int tl_image_missing_count(TlImage *image);
 
 /* The libSystem calls through which a program finds and loads code while it runs (dlopen, dlsym, dladdr, dlerror,
    _NSGetExecutablePath, the _dyld_* list of images) answered by this loader, so code the program loads itself is
