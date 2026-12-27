@@ -6,6 +6,7 @@
 #include <string.h>
 
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #endif
@@ -167,14 +168,14 @@ static inline int32_t sign_ext9(uint32_t v) {
 static struct sigaction g_prev_sigill;
 static int g_sigill_installed;
 
-static inline uint64_t get_xreg(const arm_thread_state64_t *ss, uint32_t r, int sp_mode) {
+static inline uint64_t get_xreg(const _STRUCT_ARM_THREAD_STATE64 *ss, uint32_t r, int sp_mode) {
     if (r < 29u) return ss->__x[r];
     if (r == 29u) return ss->__fp;
     if (r == 30u) return ss->__lr;
     return sp_mode ? ss->__sp : 0u;
 }
 
-static inline void set_xreg(arm_thread_state64_t *ss, uint32_t r, uint64_t val, int sp_mode) {
+static inline void set_xreg(_STRUCT_ARM_THREAD_STATE64 *ss, uint32_t r, uint64_t val, int sp_mode) {
     if (r < 29u) ss->__x[r] = val;
     else if (r == 29u) ss->__fp = val;
     else if (r == 30u) ss->__lr = val;
@@ -196,7 +197,7 @@ static inline float frint_ts_f32(float x, int bits, int exact) {
     return (float)frint_ts_f64((double)x, bits, exact);
 }
 
-static int emu_arm84_insn(uint32_t insn, arm_thread_state64_t *ss, arm_neon_state64_t *ns) {
+static int emu_arm84_insn(uint32_t insn, _STRUCT_ARM_THREAD_STATE64 *ss, _STRUCT_ARM_NEON_STATE64 *ns) {
     /* 1. FEAT_LRCPC2: LDAPUR* / STLUR* */
     if ((insn & 0x3F200C00u) == 0x19000000u) {
         uint32_t size = (insn >> 30) & 3u;
@@ -384,8 +385,8 @@ static int emu_arm84_insn(uint32_t insn, arm_thread_state64_t *ss, arm_neon_stat
 
 static void tl_arm83_sigill_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
-    arm_thread_state64_t *ss = &uc->uc_mcontext->__ss;
-    arm_neon_state64_t *ns = &uc->uc_mcontext->__ns;
+    _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+    _STRUCT_ARM_NEON_STATE64 *ns = &uc->uc_mcontext->__ns;
     uint32_t insn = *(const uint32_t *)(uintptr_t)ss->__pc;
     if (emu_arm84_insn(insn, ss, ns)) {
         ss->__pc += 4u;
