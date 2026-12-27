@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.9",
+          "buildVersion": "296",
+          "date": "2026-12-27T16:33:00Z",
+          "localizedDescription": "Adds isolated per-run _environ data symbol shim (&g_ci_env_ptr) in ci_shim_lookup alongside _getenv/_setenv/_unsetenv/_putenv so jq env.*, libc getenv(), and _NSGetEnviron() all read the isolated per-run environment with zero host environ mutation.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.9/iDream-v0.0.9-build296.ipa",
+          "size": 17266586,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.8",
           "buildVersion": "293",
           "date": "2026-12-27T15:58:00Z",
