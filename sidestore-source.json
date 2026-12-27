@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.10",
+          "buildVersion": "298",
+          "date": "2026-12-27T16:59:00Z",
+          "localizedDescription": "Round 2 hardening: scopes defer_init strictly to top-level tl_load() (never dlopen), re-initializes uninitialized deps under ObjC executables, guards detach_and_release_image() against dangling deps[].tl references, rolls back failed load batches, prevents CIWorker.stop() from clobbering isIdleTimerDisabled for non-CI users, syncs rt__NSGetEnviron() and ns>0 child env isolation, fixes realloc OOM pointer update, skips freeing cArgv/cEnvp on timeout, prunes stale CI files on startup, and rejects duplicate Content-Length headers with 400.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.10/iDream-v0.0.10-build298.ipa",
+          "size": 17273895,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.9",
           "buildVersion": "296",
           "date": "2026-12-27T16:33:00Z",
