@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.7",
+          "buildVersion": "289",
+          "date": "2026-12-27T15:23:00Z",
+          "localizedDescription": "Snapshots and resets writable Mach-O segments on cached re-run (0 extra JIT bytes, clean Rust/C globals), guards stdin/stdout/stderr against fclose(), resets getopt & applies/restores env, makes /health lock-free, resolves /Documents args, and recovers NWListener after backgrounding.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.7/iDream-v0.0.7-build289.ipa",
+          "size": 17245791,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.6",
           "buildVersion": "286",
           "date": "2026-12-27T14:34:00Z",
