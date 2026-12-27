@@ -11,6 +11,7 @@ on:
 jobs:
   macos-arm64-on-ipad:
     runs-on: [self-hosted, ipad-macos, arm64-darwin]
+    timeout-minutes: 10
     steps:
       - name: Check iPad CIWorker Health & JIT
         shell: bash
@@ -26,10 +27,12 @@ jobs:
 
       - name: Run Native Apple Silicon jq (arm64 macOS) — Version, Stdin, Env & Exit Code
         shell: bash
+        env:
+          JQ_EXPR: ${{ inputs.jq_expr }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
-          ipad-exec /tmp/mac-test-bins/jq-macos-arm64 -- ${{ inputs.jq_expr }}
+          ipad-exec --no-stdin /tmp/mac-test-bins/jq-macos-arm64 -- "$JQ_EXPR"
           OUT=$(printf '{"runner":"ipad-a12z","vals":[10,20,30,40]}' | ipad-exec -e "CI_RUN_ID=${GITHUB_RUN_ID}" /tmp/mac-test-bins/jq-macos-arm64 -- -c '{runner, sum: (.vals|add), run_id: env.CI_RUN_ID}')
           echo "jq transform output: $OUT"
           echo "$OUT" | grep -q '"sum":100'
