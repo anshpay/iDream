@@ -624,6 +624,31 @@ HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void)
     return atomic_load_explicit(&henge_prewarmed_ready, memory_order_acquire) ? &henge_prewarmed : NULL;
 }
 
+static _Atomic int henge_jit_owner = HENGE_JIT_OWNER_NONE;
+
+HENGE_EXPORT bool henge_jit_claim_owner(int owner)
+{
+    int cur = atomic_load_explicit(&henge_jit_owner, memory_order_acquire);
+    if (cur == owner && owner == HENGE_JIT_OWNER_TL_CI) return true;
+    int expected = HENGE_JIT_OWNER_NONE;
+    return atomic_compare_exchange_strong_explicit(
+        &henge_jit_owner, &expected, owner,
+        memory_order_acq_rel, memory_order_acquire);
+}
+
+HENGE_EXPORT void henge_jit_release_owner(int owner)
+{
+    int expected = owner;
+    (void)atomic_compare_exchange_strong_explicit(
+        &henge_jit_owner, &expected, HENGE_JIT_OWNER_NONE,
+        memory_order_acq_rel, memory_order_acquire);
+}
+
+HENGE_EXPORT int henge_jit_current_owner(void)
+{
+    return atomic_load_explicit(&henge_jit_owner, memory_order_acquire);
+}
+
 /*
  * One region, two users. The native runtime writes from the bottom of it and QEMU's TCG takes the top, so an Android app
  * started while Android itself runs (or Android started after one) does not write its code over the other's: that ended in

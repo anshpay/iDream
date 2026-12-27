@@ -97,7 +97,10 @@ static void on_exit(int reason, int sync_failed) {
     stopped_rx = hv_net_rx_frames;
     /* The restore stack owns separate USB workers for the installer session.
        Normal guest sessions release everything before another boot is allowed. */
-    if (!installer_session) hv_vm_destroy();
+    if (!installer_session) {
+        hv_vm_destroy();
+        henge_jit_release_owner(HENGE_JIT_OWNER_VM);
+    }
     state = 2;
     fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended%s\n",
             exit_description(), halt, installer_session ? "" : ", machine released");
@@ -106,8 +109,8 @@ static void on_exit(int reason, int sync_failed) {
 
 /* Holds api_lock through creation so UI snapshots cannot see a partial board. */
 static int begin_start(char *err, size_t errlen) {
-    if (atomic_load(&henge_tl_ran)) {
-        snprintf(err, errlen, "A Mac app ran in this launch. Quit Henge (swipe it away) and open it again to start a Mac.");
+    if (atomic_load(&henge_tl_ran) || !henge_jit_claim_owner(HENGE_JIT_OWNER_VM)) {
+        snprintf(err, errlen, "A Mac app or CI worker owns the JIT region in this launch. Quit Henge (swipe it away) and open it again to start a Mac.");
         return -1;
     }
     pthread_rwlock_wrlock(&api_lock);
@@ -116,6 +119,7 @@ static int begin_start(char *err, size_t errlen) {
                  ? "The installer is still attached. Quit Henge and open it again before starting a Mac."
                  : "The previous Mac is still running or finishing its shutdown.");
         pthread_rwlock_unlock(&api_lock);
+        if (!installer_session) henge_jit_release_owner(HENGE_JIT_OWNER_VM);
         return -1;
     }
     state = 3;
@@ -123,7 +127,10 @@ static int begin_start(char *err, size_t errlen) {
 }
 
 static int failed_start(void) {
-    if (!installer_session) hv_vm_destroy();
+    if (!installer_session) {
+        hv_vm_destroy();
+        henge_jit_release_owner(HENGE_JIT_OWNER_VM);
+    }
     state = installer_session ? 2 : 0;
     pthread_rwlock_unlock(&api_lock);
     return -1;

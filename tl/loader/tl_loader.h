@@ -70,6 +70,8 @@ typedef struct TlHost {
     int defer_init;
     /* Optional per-run environ pointer for ns == 0 (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
     char ***(*environ_ptr)(void);
+    /* Optional fail-closed callback invoked when a guest calls a missing-symbol stub. */
+    void (*on_missing_call)(const char *symbol);
 } TlHost;
 
 /* A region shaped like iOS's (an RX mapping plus an RW alias of the same
@@ -97,6 +99,7 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
 /* Number of times tl_run_main() has started this image, and reset of its snapshotted writable segments for reuse. */
 int tl_image_runs(const TlImage *image);
 int tl_image_has_snapshot(const TlImage *image);
+int tl_image_can_reset(TlImage *image);
 int tl_reset_image(TlImage *image);
 
 /* The libSystem calls through which a program finds and loads code while it runs (dlopen, dlsym, dladdr, dlerror,

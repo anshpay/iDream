@@ -6,8 +6,10 @@ import UIKit
 
 /// Local USB-only HTTP/1.1 CI worker bound strictly to 127.0.0.1:2727.
 /// Reached from a Linux/macOS host over USB via `iproxy -s 127.0.0.1 2727:2727`.
-/// Requires explicit opt-in (Settings toggle or USB-AFC `Documents/CI/.enabled`)
-/// and authenticates `POST /run` with a per-device Bearer token in `Documents/CI/.token`.
+/// Intended for trusted CI workloads only: native Mach-O binaries execute in-process
+/// inside iDream's iOS sandbox. Requires explicit opt-in (Settings toggle or USB-AFC
+/// marker) and authenticates `POST /run` with a per-device Bearer token stored under
+/// `Library/Application Support/CIWorker/.token` (outside `Documents/CI`).
 final class CIWorker: ObservableObject {
     static let shared = CIWorker()
     static let port: UInt16 = 2727
@@ -18,8 +20,14 @@ final class CIWorker: ObservableObject {
     private let queue = DispatchQueue(label: "com.henge.ci-worker", qos: .userInitiated)
     private let execQueue = DispatchQueue(label: "com.henge.ci-exec", qos: .userInitiated)
     private let startTime = CFAbsoluteTimeGetCurrent()
+
+    private static let maxHeaderBytes = 16 * 1024
     private static let maxRequestBytes = 8 * 1024 * 1024
+    private static let maxTotalBufferedBytes = 16 * 1024 * 1024
     private static let maxOutputBytes = 4 * 1024 * 1024
+    private static let maxActiveConnections = 16
+    private static let maxQueuedJobs = 8
+    private static let arenaLowThresholdBytes = 32 * 1024 * 1024
     private static let readTimeoutSec: TimeInterval = 15.0
     private static let defaultExecTimeoutSec: Int32 = 300
     private static let maxExecTimeoutSec: Int32 = 1800
@@ -27,7 +35,12 @@ final class CIWorker: ObservableObject {
     private var listener: NWListener?
     private var started = false
     private var shouldRun = false
+    private var runGeneration: UInt64 = 0
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var totalBufferedBytes: Int = 0
+    private var queuedJobs: Int = 0
     private var authToken: String = ""
+    private var cacheEpoch: String = ""
 
     private var docsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -37,29 +50,45 @@ final class CIWorker: ObservableObject {
         docsURL.appendingPathComponent("CI", isDirectory: true)
     }
 
+    private var supportRootURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CIWorker", isDirectory: true)
+    }
+
     private var enabledMarkerURL: URL {
+        supportRootURL.appendingPathComponent(".enabled")
+    }
+
+    private var legacyEnabledMarkerURL: URL {
         ciRootURL.appendingPathComponent(".enabled")
     }
 
     private var tokenFileURL: URL {
-        ciRootURL.appendingPathComponent(".token")
+        supportRootURL.appendingPathComponent(".token")
+    }
+
+    private var epochFileURL: URL {
+        supportRootURL.appendingPathComponent(".epoch")
     }
 
     var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: Self.enabledKey) ||
-            FileManager.default.fileExists(atPath: enabledMarkerURL.path)
+            FileManager.default.fileExists(atPath: enabledMarkerURL.path) ||
+            FileManager.default.fileExists(atPath: legacyEnabledMarkerURL.path)
     }
 
     func setEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if enabled {
-            try? FileManager.default.createDirectory(at: ciRootURL, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: supportRootURL, withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportRootURL.path)
             if !FileManager.default.fileExists(atPath: enabledMarkerURL.path) {
                 try? Data("1\n".utf8).write(to: enabledMarkerURL, options: .atomic)
             }
             startIfEnabled()
         } else {
             try? FileManager.default.removeItem(at: enabledMarkerURL)
+            try? FileManager.default.removeItem(at: legacyEnabledMarkerURL)
             stop()
         }
     }
@@ -68,7 +97,7 @@ final class CIWorker: ObservableObject {
         guard isEnabled else {
             queue.async {
                 if self.started || self.shouldRun {
-                    self.stop()
+                    self.stopLocked()
                 }
             }
             return
@@ -79,6 +108,17 @@ final class CIWorker: ObservableObject {
     private func pruneStaleCIFiles() {
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-24 * 3600)
+        // Remove any leftover temp stdin/capture files from prior launches/timeouts.
+        let tmpDir = fm.temporaryDirectory
+        if let items = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for url in items where url.lastPathComponent.hasPrefix("ci-in-") ||
+                url.lastPathComponent.hasPrefix("ci-out-") ||
+                url.lastPathComponent.hasPrefix("ci-err-") {
+                try? fm.removeItem(at: url)
+            }
+        }
+        // Clean legacy token file out of Documents/CI if present from earlier builds.
+        try? fm.removeItem(at: ciRootURL.appendingPathComponent(".token"))
         let workDir = ciRootURL.appendingPathComponent("work", isDirectory: true)
         if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
             for url in items {
@@ -107,7 +147,10 @@ final class CIWorker: ObservableObject {
             self.shouldRun = true
             guard !self.started else { return }
             self.started = true
+            self.runGeneration &+= 1
+            let gen = self.runGeneration
             self.authToken = self.loadOrCreateAuthToken()
+            self.cacheEpoch = self.loadOrCreateCacheEpoch()
             self.pruneStaleCIFiles()
             DispatchQueue.main.async {
                 UIApplication.shared.isIdleTimerDisabled = true
@@ -131,9 +174,9 @@ final class CIWorker: ObservableObject {
                         self.listener = nil
                         self.started = false
                         DispatchQueue.main.async { self.isListening = false }
-                        if self.shouldRun {
+                        if self.shouldRun && self.runGeneration == gen {
                             self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                                guard let self, self.shouldRun, !self.started else { return }
+                                guard let self, self.shouldRun, self.runGeneration == gen, !self.started else { return }
                                 self.start()
                             }
                         }
@@ -146,7 +189,7 @@ final class CIWorker: ObservableObject {
                     }
                 }
                 listener.newConnectionHandler = { [weak self] conn in
-                    self?.handle(conn)
+                    self?.handle(conn, generation: gen)
                 }
                 listener.start(queue: self.queue)
                 self.listener = listener
@@ -160,23 +203,35 @@ final class CIWorker: ObservableObject {
 
     func stop() {
         queue.async {
-            let wasActive = self.started || self.shouldRun || self.listener != nil
-            self.shouldRun = false
-            self.listener?.cancel()
-            self.listener = nil
-            self.started = false
-            if wasActive {
-                DispatchQueue.main.async {
-                    UIApplication.shared.isIdleTimerDisabled = false
-                    self.isListening = false
-                }
+            self.stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        let wasActive = self.started || self.shouldRun || self.listener != nil
+        self.shouldRun = false
+        self.runGeneration &+= 1
+        self.listener?.cancel()
+        self.listener = nil
+        self.started = false
+        let conns = Array(self.activeConnections.values)
+        self.activeConnections.removeAll()
+        self.totalBufferedBytes = 0
+        for conn in conns {
+            conn.cancel()
+        }
+        if wasActive {
+            DispatchQueue.main.async {
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.isListening = false
             }
         }
     }
 
     private func loadOrCreateAuthToken() -> String {
         let fm = FileManager.default
-        try? fm.createDirectory(at: ciRootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: supportRootURL, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportRootURL.path)
         if let existing = try? String(contentsOf: tokenFileURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            existing.count >= 32 {
@@ -200,6 +255,19 @@ final class CIWorker: ObservableObject {
         return token
     }
 
+    private func loadOrCreateCacheEpoch() -> String {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: supportRootURL, withIntermediateDirectories: true)
+        if let existing = try? String(contentsOf: epochFileURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           existing.count >= 16 {
+            return existing
+        }
+        let epoch = UUID().uuidString.lowercased()
+        try? Data((epoch + "\n").utf8).write(to: epochFileURL, options: .atomic)
+        return epoch
+    }
+
     private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
         let bb = Array(b.utf8)
@@ -219,39 +287,74 @@ final class CIWorker: ObservableObject {
         return constantTimeEquals(provided, authToken)
     }
 
-    private func handle(_ conn: NWConnection) {
+    private func handle(_ conn: NWConnection, generation: UInt64) {
+        if generation != self.runGeneration || self.activeConnections.count >= Self.maxActiveConnections {
+            conn.start(queue: queue)
+            sendJSON(503, ["ok": false, "error": "Too many concurrent connections"], on: conn)
+            return
+        }
+        let connID = ObjectIdentifier(conn)
+        activeConnections[connID] = conn
         conn.start(queue: queue)
         var buffer = Data()
+        var bufferedAccounted = 0
         var sentContinue = false
         var finished = false
 
+        func releaseBufferAccounting() {
+            if bufferedAccounted > 0 {
+                self.totalBufferedBytes = max(0, self.totalBufferedBytes - bufferedAccounted)
+                bufferedAccounted = 0
+            }
+        }
+
         let timeoutWork = DispatchWorkItem { [weak self] in
-            guard !finished else { return }
+            guard let self, !finished else { return }
             finished = true
-            self?.sendJSON(408, ["ok": false, "error": "Request read timeout"], on: conn)
+            releaseBufferAccounting()
+            self.activeConnections.removeValue(forKey: connID)
+            self.sendJSON(408, ["ok": false, "error": "Request read timeout"], on: conn)
         }
         queue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
+
+        func finishWithError(_ status: Int, _ msg: String) {
+            guard !finished else { return }
+            finished = true
+            timeoutWork.cancel()
+            releaseBufferAccounting()
+            self.activeConnections.removeValue(forKey: connID)
+            self.sendJSON(status, ["ok": false, "error": msg], on: conn)
+        }
 
         func receiveMore() {
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
                 guard let self, !finished else { return }
-                if let data, !data.isEmpty { buffer.append(data) }
-                if buffer.count > Self.maxRequestBytes + 65536 {
-                    finished = true
-                    timeoutWork.cancel()
-                    self.sendJSON(413, ["ok": false, "error": "Request too large"], on: conn)
+                if generation != self.runGeneration {
+                    finishWithError(503, "CI worker stopped")
+                    return
+                }
+                if let data, !data.isEmpty {
+                    if self.totalBufferedBytes + data.count > Self.maxTotalBufferedBytes {
+                        finishWithError(503, "Server buffer capacity exceeded")
+                        return
+                    }
+                    buffer.append(data)
+                    self.totalBufferedBytes += data.count
+                    bufferedAccounted += data.count
+                }
+                if buffer.count > Self.maxRequestBytes + Self.maxHeaderBytes {
+                    finishWithError(413, "Request too large")
                     return
                 }
                 switch self.parseHTTP(buffer) {
                 case .valid(let req):
                     finished = true
                     timeoutWork.cancel()
-                    self.dispatch(req, on: conn)
+                    releaseBufferAccounting()
+                    self.dispatch(req, on: conn, connID: connID, generation: generation)
                     return
                 case .invalid(let status, let msg):
-                    finished = true
-                    timeoutWork.cancel()
-                    self.sendJSON(status, ["ok": false, "error": msg], on: conn)
+                    finishWithError(status, msg)
                     return
                 case .incomplete(let needsContinue):
                     if needsContinue && !sentContinue {
@@ -262,6 +365,8 @@ final class CIWorker: ObservableObject {
                 if isComplete || error != nil {
                     finished = true
                     timeoutWork.cancel()
+                    releaseBufferAccounting()
+                    self.activeConnections.removeValue(forKey: connID)
                     conn.cancel()
                     return
                 }
@@ -286,8 +391,11 @@ final class CIWorker: ObservableObject {
 
     private func parseHTTP(_ data: Data) -> ParseResult {
         guard let sep = data.range(of: Data("\r\n\r\n".utf8)) else {
-            if data.count > 65536 { return .invalid(431, "Headers too large") }
+            if data.count > Self.maxHeaderBytes { return .invalid(431, "Headers too large") }
             return .incomplete(needsContinue: false)
+        }
+        if sep.lowerBound > Self.maxHeaderBytes {
+            return .invalid(431, "Headers too large")
         }
         let headerData = data[..<sep.lowerBound]
         guard let headerStr = String(data: headerData, encoding: .utf8) else {
@@ -296,33 +404,39 @@ final class CIWorker: ObservableObject {
         let lines = headerStr.components(separatedBy: "\r\n")
         guard let first = lines.first else { return .invalid(400, "Empty request line") }
         let parts = first.split(separator: " ")
-        guard parts.count >= 2 else { return .invalid(400, "Malformed request line") }
+        guard parts.count == 3, parts[2].hasPrefix("HTTP/1.") else {
+            return .invalid(400, "Malformed request line")
+        }
         let method = String(parts[0])
         let path = String(parts[1])
+        if method != "GET" && method != "POST" {
+            return .invalid(405, "Method not allowed")
+        }
 
         var headers: [String: String] = [:]
         var contentLength = 0
-        var sawContentLength = false
+        let singleValueHeaders: Set<String> = ["content-length", "host", "authorization", "content-type"]
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard !line.isEmpty, let colon = line.firstIndex(of: ":") else {
+                return .invalid(400, "Malformed HTTP header line")
+            }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if key == "content-length" {
-                if sawContentLength {
-                    return .invalid(400, "Duplicate Content-Length header")
-                }
-                sawContentLength = true
+            guard !key.isEmpty else { return .invalid(400, "Empty HTTP header name") }
+            if singleValueHeaders.contains(key) && headers[key] != nil {
+                return .invalid(400, "Duplicate \(key) header")
             }
             headers[key] = val
         }
         if headers["origin"] != nil {
             return .invalid(403, "Cross-origin requests are forbidden")
         }
-        if let te = headers["transfer-encoding"], te.lowercased().contains("chunked") {
-            return .invalid(501, "Chunked transfer encoding is not supported")
+        if headers["transfer-encoding"] != nil {
+            return .invalid(501, "Transfer-Encoding is not supported")
         }
         if let clStr = headers["content-length"] {
-            guard let parsed = Int(clStr), parsed >= 0 else {
+            guard !clStr.isEmpty, clStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let parsed = Int(clStr), parsed >= 0 else {
                 return .invalid(400, "Invalid Content-Length")
             }
             if parsed > Self.maxRequestBytes {
@@ -340,7 +454,7 @@ final class CIWorker: ObservableObject {
         return .valid(HTTPRequest(method: method, path: path, headers: headers, body: body))
     }
 
-    private func sendJSON(_ status: Int, _ obj: [String: Any], on conn: NWConnection) {
+    private func sendJSON(_ status: Int, _ obj: [String: Any], on conn: NWConnection, connID: ObjectIdentifier? = nil) {
         let body = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
         let reason: String
         switch status {
@@ -349,9 +463,11 @@ final class CIWorker: ObservableObject {
         case 401: reason = "Unauthorized"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
         case 408: reason = "Request Timeout"
         case 413: reason = "Payload Too Large"
         case 415: reason = "Unsupported Media Type"
+        case 429: reason = "Too Many Requests"
         case 431: reason = "Request Header Fields Too Large"
         case 500: reason = "Internal Server Error"
         case 501: reason = "Not Implemented"
@@ -362,7 +478,12 @@ final class CIWorker: ObservableObject {
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var resp = Data(header.utf8)
         resp.append(body)
-        conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+        conn.send(content: resp, completion: .contentProcessed { [weak self] _ in
+            if let connID {
+                self?.queue.async { self?.activeConnections.removeValue(forKey: connID) }
+            }
+            conn.cancel()
+        })
     }
 
     private func canonicalizePath(_ rawPath: String) -> String? {
@@ -372,7 +493,6 @@ final class CIWorker: ObservableObject {
         if fm.fileExists(atPath: standardized.path) {
             return standardized.resolvingSymlinksInPath().path
         }
-        // Resolve deepest existing ancestor to catch symlink escapes even for not-yet-created paths.
         var tail: [String] = []
         var cur = standardized
         while !fm.fileExists(atPath: cur.path) {
@@ -408,8 +528,8 @@ final class CIWorker: ObservableObject {
             candidate = ciRoot + "/" + raw
         }
         guard let canonical = canonicalizePath(candidate),
-              let tokenCanonical = canonicalizePath(tokenFileURL.path) else { return nil }
-        if canonical == tokenCanonical { return nil }
+              let supportCanonical = canonicalizePath(supportRootURL.path) else { return nil }
+        if isWithin(canonical, root: supportCanonical) { return nil }
         for root in allowedRoots {
             if isWithin(canonical, root: root) {
                 return canonical
@@ -418,21 +538,12 @@ final class CIWorker: ObservableObject {
         return nil
     }
 
-    private func readBoundedFile(_ url: URL) -> (data: Data, totalBytes: Int, truncated: Bool) {
-        let total = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.intValue ?? 0
-        guard total > 0, let fh = try? FileHandle(forReadingFrom: url) else {
-            return (Data(), total, false)
-        }
-        defer { try? fh.close() }
-        let chunk = (try? fh.read(upToCount: Self.maxOutputBytes)) ?? Data()
-        return (chunk, total, total > Self.maxOutputBytes)
-    }
-
-    private func dispatch(_ req: HTTPRequest, on conn: NWConnection) {
+    private func dispatch(_ req: HTTPRequest, on conn: NWConnection, connID: ObjectIdentifier, generation: UInt64) {
         let route = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
         if req.method == "GET" && route == "/health" {
             let jitUsed = Int(henge_tl_ci_jit_used())
             let jitTotal = Int(henge_tl_ci_jit_total())
+            let jitRemaining = max(0, jitTotal - jitUsed)
             let jitReady = jitTotal > 0 && (JITBootstrap.prewarmed || JITBootstrap.isLive)
             let wedged = henge_tl_ci_wedged() != 0
             let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
@@ -441,6 +552,7 @@ final class CIWorker: ObservableObject {
                 "ok": !wedged,
                 "wedged": wedged,
                 "auth_required": true,
+                "cache_epoch": cacheEpoch,
                 "device": HengeLog.deviceModel,
                 "version": version,
                 "build": build,
@@ -448,54 +560,61 @@ final class CIWorker: ObservableObject {
                 "jit_ready": jitReady,
                 "jit_used_bytes": jitUsed,
                 "jit_total_bytes": jitTotal,
-                "jit_remaining_bytes": max(0, jitTotal - jitUsed),
+                "jit_remaining_bytes": jitRemaining,
+                "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes,
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
-                "in_flight": henge_tl_ci_in_flight() != 0
+                "in_flight": henge_tl_ci_in_flight() != 0,
+                "queued_jobs": queuedJobs,
+                "active_connections": activeConnections.count
             ]
             if isAuthorized(req.headers) {
                 payload["documents"] = docsURL.path
             }
-            sendJSON(wedged ? 503 : 200, payload, on: conn)
+            sendJSON(wedged ? 503 : 200, payload, on: conn, connID: connID)
             return
         }
         if req.method == "POST" && route == "/run" {
             guard isAuthorized(req.headers) else {
-                sendJSON(401, ["ok": false, "error": "Unauthorized: missing or invalid Bearer token"], on: conn)
+                sendJSON(401, ["ok": false, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
                 return
             }
             let ct = req.headers["content-type"]?.lowercased() ?? ""
             guard ct.hasPrefix("application/json") else {
-                sendJSON(415, ["ok": false, "error": "Content-Type must be application/json"], on: conn)
+                sendJSON(415, ["ok": false, "error": "Content-Type must be application/json"], on: conn, connID: connID)
                 return
             }
             if henge_tl_ci_wedged() != 0 {
-                sendJSON(503, ["ok": false, "wedged": true, "error": "CI worker wedged after a timed-out job; relaunch iDream"], on: conn)
+                sendJSON(503, ["ok": false, "wedged": true, "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"], on: conn, connID: connID)
                 return
             }
             if henge_tl_ci_jit_total() == 0 || !(JITBootstrap.prewarmed || JITBootstrap.isLive) {
-                sendJSON(503, ["ok": false, "error": "JIT prewarm not ready yet"], on: conn)
+                sendJSON(503, ["ok": false, "error": "JIT prewarm not ready yet"], on: conn, connID: connID)
+                return
+            }
+            if queuedJobs >= Self.maxQueuedJobs {
+                sendJSON(429, ["ok": false, "error": "CI worker queue full (max \(Self.maxQueuedJobs) pending jobs)"], on: conn, connID: connID)
                 return
             }
             guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
                   let rawPath = json["path"] as? String, !rawPath.isEmpty else {
-                sendJSON(400, ["ok": false, "error": "Missing 'path' in JSON body"], on: conn)
+                sendJSON(400, ["ok": false, "error": "Missing 'path' in JSON body"], on: conn, connID: connID)
                 return
             }
 
             try? FileManager.default.createDirectory(at: ciRootURL, withIntermediateDirectories: true)
             guard let ciRoot = canonicalizePath(ciRootURL.path),
                   let macAppsRoot = canonicalizePath(docsURL.appendingPathComponent("Mac Apps").path) else {
-                sendJSON(500, ["ok": false, "error": "Failed to resolve sandbox roots"], on: conn)
+                sendJSON(500, ["ok": false, "error": "Failed to resolve sandbox roots"], on: conn, connID: connID)
                 return
             }
             guard let binPath = resolveContainedPath(rawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
-                sendJSON(403, ["ok": false, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn)
+                sendJSON(403, ["ok": false, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
                 return
             }
 
             let rawCwd = (json["cwd"] as? String) ?? "/Documents/CI/work"
             guard let cwdPath = resolveContainedPath(rawCwd, allowedRoots: [ciRoot]) else {
-                sendJSON(403, ["ok": false, "error": "Working directory must reside inside Documents/CI"], on: conn)
+                sendJSON(403, ["ok": false, "error": "Working directory must reside inside Documents/CI"], on: conn, connID: connID)
                 return
             }
 
@@ -505,7 +624,7 @@ final class CIWorker: ObservableObject {
             for arg in rawArgs {
                 if arg == "/Documents" || arg.hasPrefix("/Documents/") {
                     guard let resolved = resolveContainedPath(arg, allowedRoots: [ciRoot, macAppsRoot]) else {
-                        sendJSON(403, ["ok": false, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn)
+                        sendJSON(403, ["ok": false, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
                         return
                     }
                     extraArgs.append(resolved)
@@ -521,7 +640,7 @@ final class CIWorker: ObservableObject {
             var resolvedStdinPath = ""
             if let rawStdinPath, !rawStdinPath.isEmpty {
                 guard let safeIn = resolveContainedPath(rawStdinPath, allowedRoots: [ciRoot]) else {
-                    sendJSON(403, ["ok": false, "error": "stdin_path must reside inside Documents/CI"], on: conn)
+                    sendJSON(403, ["ok": false, "error": "stdin_path must reside inside Documents/CI"], on: conn, connID: connID)
                     return
                 }
                 resolvedStdinPath = safeIn
@@ -529,7 +648,7 @@ final class CIWorker: ObservableObject {
             let stdinData: Data?
             if let stdinB64 {
                 guard let decoded = Data(base64Encoded: stdinB64) else {
-                    sendJSON(400, ["ok": false, "error": "Invalid base64 in stdin_b64"], on: conn)
+                    sendJSON(400, ["ok": false, "error": "Invalid base64 in stdin_b64"], on: conn, connID: connID)
                     return
                 }
                 stdinData = decoded
@@ -542,16 +661,26 @@ final class CIWorker: ObservableObject {
             let reqTimeout = (json["timeout_sec"] as? Int).map { Int32(min(max($0, 1), Int(Self.maxExecTimeoutSec))) }
                 ?? Self.defaultExecTimeoutSec
 
-            execQueue.async {
+            queuedJobs += 1
+            execQueue.async { [weak self] in
+                guard let self else { conn.cancel(); return }
+                var stillValid = false
+                self.queue.sync {
+                    self.queuedJobs = max(0, self.queuedJobs - 1)
+                    stillValid = (self.runGeneration == generation && self.shouldRun)
+                }
+                guard stillValid else {
+                    self.sendJSON(503, ["ok": false, "error": "CI worker stopped before job started"], on: conn, connID: connID)
+                    return
+                }
                 do {
                     try FileManager.default.createDirectory(atPath: cwdPath, withIntermediateDirectories: true)
                 } catch {
-                    self.sendJSON(500, ["ok": false, "error": "Failed to create cwd: \(error.localizedDescription)"], on: conn)
+                    self.sendJSON(500, ["ok": false, "error": "Failed to create cwd: \(error.localizedDescription)"], on: conn, connID: connID)
                     return
                 }
+
                 let runID = UUID().uuidString
-                let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-out-\(runID).bin")
-                let errURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-err-\(runID).bin")
                 var tempInURL: URL? = nil
                 var finalInPath = resolvedStdinPath
                 if finalInPath.isEmpty, let stdinData {
@@ -559,7 +688,7 @@ final class CIWorker: ObservableObject {
                     do {
                         try stdinData.write(to: inURL)
                     } catch {
-                        self.sendJSON(500, ["ok": false, "error": "Failed to write stdin temp file: \(error.localizedDescription)"], on: conn)
+                        self.sendJSON(500, ["ok": false, "error": "Failed to write stdin temp file: \(error.localizedDescription)"], on: conn, connID: connID)
                         return
                     }
                     tempInURL = inURL
@@ -567,11 +696,7 @@ final class CIWorker: ObservableObject {
                 }
                 var timedOut = false
                 defer {
-                    if !timedOut {
-                        try? FileManager.default.removeItem(at: outURL)
-                        try? FileManager.default.removeItem(at: errURL)
-                        if let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
-                    }
+                    if !timedOut, let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
                 }
 
                 let argvStrings = [binPath] + extraArgs
@@ -585,64 +710,76 @@ final class CIWorker: ObservableObject {
                     }
                 }
 
+                var stdoutBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
+                var stderrBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
+                var capture = HengeCiCapture()
                 var errBuf = [CChar](repeating: 0, count: 512)
-                var snapshotReset: Int32 = 0
                 let t0 = CFAbsoluteTimeGetCurrent()
-                let rc: Int32 = cArgv.withUnsafeBufferPointer { ab in
-                    cEnvp.withUnsafeBufferPointer { eb in
-                        let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
-                        let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
-                        return henge_tl_run_ci(
-                            binPath,
-                            Int32(argvStrings.count), avPtr,
-                            Int32(envStrings.count), evPtr,
-                            cwdPath,
-                            finalInPath.isEmpty ? nil : finalInPath,
-                            outURL.path,
-                            errURL.path,
-                            reqTimeout,
-                            &snapshotReset,
-                            &errBuf, errBuf.count
-                        )
+                let rc: Int32 = stdoutBuf.withUnsafeMutableBufferPointer { outPtr in
+                    stderrBuf.withUnsafeMutableBufferPointer { errOutPtr in
+                        capture.stdout_buf = outPtr.baseAddress
+                        capture.stdout_cap = Self.maxOutputBytes
+                        capture.stderr_buf = errOutPtr.baseAddress
+                        capture.stderr_cap = Self.maxOutputBytes
+                        return cArgv.withUnsafeBufferPointer { ab in
+                            cEnvp.withUnsafeBufferPointer { eb in
+                                let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
+                                let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
+                                return henge_tl_run_ci(
+                                    binPath,
+                                    Int32(argvStrings.count), avPtr,
+                                    Int32(envStrings.count), evPtr,
+                                    cwdPath,
+                                    finalInPath.isEmpty ? nil : finalInPath,
+                                    reqTimeout,
+                                    &capture,
+                                    &errBuf, errBuf.count
+                                )
+                            }
+                        }
                     }
                 }
                 if rc == -2 { timedOut = true }
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                let outRead = self.readBoundedFile(outURL)
-                let errRead = self.readBoundedFile(errURL)
-                let stdoutText = String(decoding: outRead.data, as: UTF8.self)
-                let stderrText = String(decoding: errRead.data, as: UTF8.self)
-                let combinedText = stdoutText + stderrText
+                let stdoutText = String(decoding: stdoutBuf.prefix(capture.stdout_captured), as: UTF8.self)
+                let stderrText = String(decoding: stderrBuf.prefix(capture.stderr_captured), as: UTF8.self)
                 let errText = String(cString: errBuf)
+                let missingCalled = withUnsafePointer(to: &capture.missing_called) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+                }
                 let jitUsed = Int(henge_tl_ci_jit_used())
                 let jitTotal = Int(henge_tl_ci_jit_total())
+                let jitRemaining = max(0, jitTotal - jitUsed)
                 let wedged = henge_tl_ci_wedged() != 0
                 let status = (rc == -2) ? 504 : 200
+                let outTrunc = capture.stdout_total > capture.stdout_captured
+                let errTrunc = capture.stderr_total > capture.stderr_captured
 
                 self.sendJSON(status, [
-                    "ok": rc >= 0 && errText.isEmpty,
+                    "ok": rc >= 0 && errText.isEmpty && missingCalled.isEmpty,
                     "exit_code": Int(rc),
                     "duration_ms": (elapsedMs * 100.0).rounded() / 100.0,
                     "stdout": stdoutText,
                     "stderr": stderrText,
-                    "output": combinedText,
-                    "stdout_bytes": outRead.totalBytes,
-                    "stderr_bytes": errRead.totalBytes,
-                    "output_bytes": outRead.totalBytes + errRead.totalBytes,
-                    "stdout_truncated": outRead.truncated,
-                    "stderr_truncated": errRead.truncated,
-                    "truncated": outRead.truncated || errRead.truncated,
-                    "snapshot_reset": snapshotReset != 0,
+                    "stdout_bytes": Int(capture.stdout_total),
+                    "stderr_bytes": Int(capture.stderr_total),
+                    "stdout_truncated": outTrunc,
+                    "stderr_truncated": errTrunc,
+                    "truncated": outTrunc || errTrunc,
+                    "snapshot_reset": capture.snapshot_reset != 0,
+                    "missing_symbols_bound": Int(capture.missing_bound),
+                    "missing_symbol_called": missingCalled,
                     "wedged": wedged,
                     "error": errText,
                     "jobs_run": Int(henge_tl_ci_jobs_run()),
                     "jit_used_bytes": jitUsed,
                     "jit_total_bytes": jitTotal,
-                    "jit_remaining_bytes": max(0, jitTotal - jitUsed)
-                ], on: conn)
+                    "jit_remaining_bytes": jitRemaining,
+                    "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
+                ], on: conn, connID: connID)
             }
             return
         }
-        sendJSON(404, ["ok": false, "error": "Unknown endpoint"], on: conn)
+        sendJSON(404, ["ok": false, "error": "Unknown endpoint"], on: conn, connID: connID)
     }
 }

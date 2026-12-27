@@ -402,6 +402,45 @@ static void *shim_lookup(const char *install_name, const char *symbol) {
     return NULL;
 }
 
+/* Track guest-spawned pthreads so CIWorker can verify guest quiescence before resetting globals/fds. */
+static _Atomic int g_ci_guest_threads = 0;
+
+typedef struct CiGuestThreadStart {
+    void *(*fn)(void *);
+    void *arg;
+} CiGuestThreadStart;
+
+static void ci_guest_thread_done(void *opaque) {
+    (void)opaque;
+    atomic_fetch_sub(&g_ci_guest_threads, 1);
+}
+
+static void *ci_guest_thread_trampoline(void *opaque) {
+    CiGuestThreadStart *st = opaque;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    void *ret = NULL;
+    pthread_cleanup_push(ci_guest_thread_done, NULL);
+    ret = fn(arg);
+    pthread_cleanup_pop(1);
+    return ret;
+}
+
+static int guest_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
+    CiGuestThreadStart *st = malloc(sizeof *st);
+    if (!st) return ENOMEM;
+    st->fn = start_routine;
+    st->arg = arg;
+    atomic_fetch_add(&g_ci_guest_threads, 1);
+    int r = pthread_create(thread, attr, ci_guest_thread_trampoline, st);
+    if (r != 0) {
+        atomic_fetch_sub(&g_ci_guest_threads, 1);
+        free(st);
+    }
+    return r;
+}
+
 static void *ci_shim_lookup(const char *install_name, const char *symbol) {
     if (install_name && install_name[0] != '\0' &&
         !strstr(install_name, "libSystem") &&
@@ -413,6 +452,7 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
     if (!strcmp(symbol, "_setenv")) return (void *)guest_setenv;
     if (!strcmp(symbol, "_unsetenv")) return (void *)guest_unsetenv;
     if (!strcmp(symbol, "_putenv")) return (void *)guest_putenv;
+    if (!strcmp(symbol, "_pthread_create")) return (void *)guest_pthread_create;
     return NULL;
 }
 
@@ -448,12 +488,17 @@ int henge_tl_ran_program(void) { return atomic_load(&runs); }
 void henge_tl_mark_ran(void) { atomic_store(&runs, 1); }
 
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen) {
-    if (atomic_load(&runs)) return snprintf(err, errlen, "One program per launch: quit Henge (swipe it away) and open it again to run another."), -1;
-    int vm = henge_vm_state();
-    if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
+    if (atomic_load(&runs) || !henge_jit_claim_owner(HENGE_JIT_OWNER_TL_SINGLE))
+        return snprintf(err, errlen, "One program per launch (or JIT already owned by VM/CI): quit Henge and open it again."), -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
-    if (!jit || !jit->rw_addr || !jit->rx_addr) return snprintf(err, errlen, "Turn on JIT first."), -1;
-    if (jit->size < 4 * (size_t)TL_REGION) return snprintf(err, errlen, "The JIT region is too small."), -1;
+    if (!jit || !jit->rw_addr || !jit->rx_addr) {
+        henge_jit_release_owner(HENGE_JIT_OWNER_TL_SINGLE);
+        return snprintf(err, errlen, "Turn on JIT first."), -1;
+    }
+    if (jit->size < 4 * (size_t)TL_REGION) {
+        henge_jit_release_owner(HENGE_JIT_OWNER_TL_SINGLE);
+        return snprintf(err, errlen, "The JIT region is too small."), -1;
+    }
     TlHost host;
     memset(&host, 0, sizeof host);
     size_t at = jit->size - TL_REGION;
@@ -559,24 +604,90 @@ static void *ci_run_thread(void *opaque) {
     return NULL;
 }
 
+static pthread_mutex_t g_ci_missing_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ci_missing_called[256];
+
+static void ci_on_missing_call(const char *symbol) {
+    pthread_mutex_lock(&g_ci_missing_mu);
+    if (!g_ci_missing_called[0] && symbol) {
+        snprintf(g_ci_missing_called, sizeof g_ci_missing_called, "%s", symbol);
+    }
+    pthread_mutex_unlock(&g_ci_missing_mu);
+    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: guest called unsupported symbol %s -> failing with exit 127\n",
+            symbol ? symbol : "?");
+    guest_exit(127);
+}
+
+typedef struct CiPipeDrain {
+    int fd;
+    pthread_mutex_t mu;
+    uint8_t *buf;
+    size_t cap;
+    size_t captured;
+    size_t total;
+    int detached;
+} CiPipeDrain;
+
+static void *ci_pipe_drain_thread(void *opaque) {
+    CiPipeDrain *d = opaque;
+    uint8_t tmp[32768];
+    for (;;) {
+        ssize_t r = read(d->fd, tmp, sizeof tmp);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        pthread_mutex_lock(&d->mu);
+        d->total += (size_t)r;
+        if (d->buf && d->captured < d->cap) {
+            size_t avail = d->cap - d->captured;
+            size_t n = (size_t)r < avail ? (size_t)r : avail;
+            memcpy(d->buf + d->captured, tmp, n);
+            d->captured += n;
+        }
+        pthread_mutex_unlock(&d->mu);
+    }
+    close(d->fd);
+    pthread_mutex_lock(&d->mu);
+    int should_free = d->detached;
+    pthread_mutex_unlock(&d->mu);
+    if (should_free) {
+        pthread_mutex_destroy(&d->mu);
+        free(d);
+    }
+    return NULL;
+}
+
+static void ci_pipe_drain_detach(CiPipeDrain *d, pthread_t t) {
+    if (!d) return;
+    pthread_mutex_lock(&d->mu);
+    d->buf = NULL;
+    d->cap = 0;
+    d->detached = 1;
+    pthread_mutex_unlock(&d->mu);
+    pthread_detach(t);
+}
+
 int henge_tl_run_ci(const char *path,
                     int argc, const char *const *argv,
                     int envc, const char *const *envp,
                     const char *cwd,
                     const char *in_path,
-                    const char *out_path,
-                    const char *err_path,
                     int timeout_sec,
-                    int *out_snapshot_reset,
+                    HengeCiCapture *cap,
                     char *err, size_t errlen) {
-    if (out_snapshot_reset) *out_snapshot_reset = 0;
-    if (atomic_load(&g_ci_wedged)) {
-        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out guest thread; relaunch iDream.");
-        return -1;
+    if (cap) {
+        cap->stdout_captured = 0;
+        cap->stdout_total = 0;
+        cap->stderr_captured = 0;
+        cap->stderr_total = 0;
+        cap->snapshot_reset = 0;
+        cap->missing_bound = 0;
+        cap->missing_called[0] = '\0';
     }
-    int vm = henge_vm_state();
-    if (vm == 1 || vm == 3 || vm == 4) {
-        snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once.");
+    if (atomic_load(&g_ci_wedged)) {
+        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out or orphaned guest thread; relaunch iDream.");
         return -1;
     }
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
@@ -586,27 +697,27 @@ int henge_tl_run_ci(const char *path,
     }
     pthread_mutex_lock(&g_ci_mu);
     if (atomic_load(&g_ci_wedged)) {
-        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out guest thread; relaunch iDream.");
+        snprintf(err, errlen, "CI worker is wedged after an earlier timed-out or orphaned guest thread; relaunch iDream.");
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
-    if (!g_ci_host_init && (atomic_load(&runs) || atomic_load(&henge_tl_ran))) {
-        snprintf(err, errlen, "Another Mac app or VM already used the JIT region in this launch; relaunch iDream.");
-        pthread_mutex_unlock(&g_ci_mu);
-        return -1;
-    }
-    atomic_store(&g_ci_in_flight, 1);
     if (!g_ci_host_init) {
+        if (atomic_load(&runs) || atomic_load(&henge_tl_ran) || !henge_jit_claim_owner(HENGE_JIT_OWNER_TL_CI)) {
+            snprintf(err, errlen, "Another Mac app or VM already owns the JIT region in this launch; relaunch iDream.");
+            pthread_mutex_unlock(&g_ci_mu);
+            return -1;
+        }
         if (g_ci_log_fd < 0) g_ci_log_fd = dup(2);
         memset(&g_ci_host, 0, sizeof g_ci_host);
         tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
         g_ci_host.map_install_name = tl_ios_map_install_name;
         g_ci_host.shim_lookup = ci_shim_lookup;
         g_ci_host.log = ci_log_line;
-        g_ci_host.processes_as_threads = 1;
+        g_ci_host.processes_as_threads = 0;
         g_ci_host.no_processes = 1;
         g_ci_host.ios_kernel_rules = 1;
-        g_ci_host.soft_missing = 1;
+        g_ci_host.soft_missing = 0;
+        g_ci_host.on_missing_call = ci_on_missing_call;
         g_ci_host.case_insensitive_fs = 1;
         g_ci_host.snapshot_data = 1;
         g_ci_host.defer_init = 1;
@@ -616,6 +727,7 @@ int henge_tl_run_ci(const char *path,
         atomic_store(&henge_tl_ran, 1);
         henge_tl_mark_ran();
     }
+    atomic_store(&g_ci_in_flight, 1);
     dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: loading %s (arena %zu/%zu MiB)\n",
             path, g_ci_host.used >> 20, g_ci_host.size >> 20);
     TlImage *exe = tl_load(&g_ci_host, path, err, errlen);
@@ -626,8 +738,22 @@ int henge_tl_run_ci(const char *path,
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
+    int miss_bound = tl_missing_count();
+    if (cap) cap->missing_bound = miss_bound;
     dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: loaded at %p, %zu bytes, %d missing symbols\n",
-            tl_image_base(exe), tl_image_size(exe), tl_missing_count());
+            tl_image_base(exe), tl_image_size(exe), miss_bound);
+
+    int did_reset = 0;
+    if (tl_image_runs(exe) > 0) {
+        if (!tl_image_can_reset(exe) || !tl_reset_image(exe)) {
+            snprintf(err, errlen, "Image or dependency lacks a complete writable-segment snapshot; cannot safely re-run in-process.");
+            atomic_store(&g_ci_in_flight, 0);
+            pthread_mutex_unlock(&g_ci_mu);
+            return -1;
+        }
+        did_reset = 1;
+    }
+    if (cap) cap->snapshot_reset = did_reset;
 
     int ac = argc > 0 ? argc : 1;
     const char **av = calloc((size_t)ac + 1, sizeof(char *));
@@ -678,22 +804,13 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
 
-    int snap_reset = tl_image_has_snapshot(exe);
-    if (tl_image_runs(exe) > 0) {
-        snap_reset = tl_reset_image(exe);
-    }
-    if (out_snapshot_reset) *out_snapshot_reset = snap_reset;
-
     char prev_cwd[1024] = "";
     int changed_cwd = 0;
     if (cwd && *cwd) {
         if (getcwd(prev_cwd, sizeof prev_cwd) == NULL || chdir(cwd) != 0) {
             snprintf(err, errlen, "Failed to chdir to %s: %s", cwd, strerror(errno));
-            free(av);
-            free(ev);
-            pthread_mutex_lock(&g_ci_env_mu);
-            ci_env_clear_locked();
-            pthread_mutex_unlock(&g_ci_env_mu);
+            free(av); free(ev);
+            pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
             atomic_store(&g_ci_in_flight, 0);
             pthread_mutex_unlock(&g_ci_mu);
             return -1;
@@ -703,36 +820,64 @@ int henge_tl_run_ci(const char *path,
 
     const char *actual_in = (in_path && *in_path) ? in_path : "/dev/null";
     int in_fd = open(actual_in, O_RDONLY);
-    int out_fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    int err_fd = (err_path && *err_path) ? open(err_path, O_CREAT | O_TRUNC | O_WRONLY, 0644) : -1;
-    if (in_fd < 0 || out_fd < 0 || (err_path && *err_path && err_fd < 0)) {
+    int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
+    if (in_fd < 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
         int e = errno;
-        snprintf(err, errlen, "Failed to open stdio redirect files: %s", strerror(e));
+        snprintf(err, errlen, "Failed to set up stdio pipes: %s", strerror(e));
         if (in_fd >= 0) close(in_fd);
-        if (out_fd >= 0) close(out_fd);
-        if (err_fd >= 0) close(err_fd);
+        if (out_pipe[0] >= 0) close(out_pipe[0]), close(out_pipe[1]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]), close(err_pipe[1]);
         if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
-        free(av);
-        free(ev);
-        pthread_mutex_lock(&g_ci_env_mu);
-        ci_env_clear_locked();
-        pthread_mutex_unlock(&g_ci_env_mu);
+        free(av); free(ev);
+        pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
 
+    CiPipeDrain *out_d = calloc(1, sizeof *out_d);
+    CiPipeDrain *err_d = calloc(1, sizeof *err_d);
     CiRunState *state = calloc(1, sizeof *state);
-    if (!state) {
-        close(in_fd); close(out_fd); if (err_fd >= 0) close(err_fd);
+    if (!out_d || !err_d || !state) {
+        free(out_d); free(err_d); free(state);
+        close(in_fd); close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
         if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
         free(av); free(ev);
         pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
-        snprintf(err, errlen, "Out of memory allocating thread state.");
+        snprintf(err, errlen, "Out of memory allocating CI capture state.");
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
     }
+    out_d->fd = out_pipe[0];
+    out_d->buf = cap ? cap->stdout_buf : NULL;
+    out_d->cap = cap ? cap->stdout_cap : 0;
+    pthread_mutex_init(&out_d->mu, NULL);
+    err_d->fd = err_pipe[0];
+    err_d->buf = cap ? cap->stderr_buf : NULL;
+    err_d->cap = cap ? cap->stderr_cap : 0;
+    pthread_mutex_init(&err_d->mu, NULL);
+
+    pthread_t out_t, err_t;
+    int out_t_ok = (pthread_create(&out_t, NULL, ci_pipe_drain_thread, out_d) == 0);
+    int err_t_ok = out_t_ok && (pthread_create(&err_t, NULL, ci_pipe_drain_thread, err_d) == 0);
+    if (!err_t_ok) {
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        if (out_t_ok) { pthread_join(out_t, NULL); pthread_mutex_destroy(&out_d->mu); free(out_d); }
+        else { close(out_pipe[0]); pthread_mutex_destroy(&out_d->mu); free(out_d); }
+        close(err_pipe[0]); pthread_mutex_destroy(&err_d->mu); free(err_d);
+        free(state);
+        close(in_fd);
+        if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
+        free(av); free(ev);
+        pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
+        snprintf(err, errlen, "Failed to spawn stdio capture threads.");
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+
     state->exe = exe;
     state->argc = ac;
     state->argv = av;
@@ -740,11 +885,19 @@ int henge_tl_run_ci(const char *path,
     pthread_mutex_init(&state->mu, NULL);
     pthread_cond_init(&state->cond, NULL);
 
+    pthread_mutex_lock(&g_ci_missing_mu);
+    g_ci_missing_called[0] = '\0';
+    pthread_mutex_unlock(&g_ci_missing_mu);
+    atomic_store(&g_ci_guest_threads, 0);
+
     fflush(NULL);
     int saved0 = dup(0), saved1 = dup(1), saved2 = dup(2);
     dup2(in_fd, 0);
-    dup2(out_fd, 1);
-    dup2(err_fd >= 0 ? err_fd : out_fd, 2);
+    dup2(out_pipe[1], 1);
+    dup2(err_pipe[1], 2);
+    close(in_fd);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
     fpurge(stdin);
     clearerr(stdin);
     clearerr(stdout);
@@ -789,16 +942,34 @@ int henge_tl_run_ci(const char *path,
         }
     }
 
-    if (timed_out) {
-        /* Leave stdio/env/av/ev untouched so the detached wedged thread cannot UAF; mark worker wedged. */
+    int orphaned_threads = 0;
+    if (!timed_out && started) {
+        /* Wait briefly for guest worker pools (e.g. Rayon) to wind down before restoring globals/fds. */
+        for (int w = 0; w < 50 && atomic_load(&g_ci_guest_threads) > 0; w++) {
+            usleep(10000);
+        }
+        orphaned_threads = atomic_load(&g_ci_guest_threads);
+        if (orphaned_threads > 0) {
+            atomic_store(&g_ci_wedged, 1);
+        }
+    }
+
+    if (timed_out || orphaned_threads > 0) {
+        ci_pipe_drain_detach(out_d, out_t);
+        ci_pipe_drain_detach(err_d, err_t);
         if (saved0 >= 0) close(saved0);
         if (saved1 >= 0) close(saved1);
         if (saved2 >= 0) close(saved2);
-        close(in_fd);
-        close(out_fd);
-        if (err_fd >= 0) close(err_fd);
-        snprintf(err, errlen, "Execution timed out after %ds; worker thread wedged until iDream relaunch.", timeout_sec);
-        dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s timed out after %ds\n", path, timeout_sec);
+        if (timed_out) {
+            snprintf(err, errlen, "Execution timed out after %ds; worker thread wedged until iDream relaunch.", timeout_sec);
+            dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s timed out after %ds\n", path, timeout_sec);
+        } else {
+            snprintf(err, errlen, "Guest left %d orphaned thread(s) alive after exit; worker fenced until iDream relaunch.", orphaned_threads);
+            dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s left %d orphaned threads\n", path, orphaned_threads);
+            pthread_cond_destroy(&state->cond);
+            pthread_mutex_destroy(&state->mu);
+            free(state);
+        }
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -2;
@@ -810,12 +981,27 @@ int henge_tl_run_ci(const char *path,
     clearerr(stdin);
     clearerr(stdout);
     clearerr(stderr);
+    /* Restoring fd 1/2 closes the last write ends of out_pipe/err_pipe, signaling EOF to both drainer threads. */
     if (saved0 >= 0) dup2(saved0, 0), close(saved0);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
-    close(in_fd);
-    close(out_fd);
-    if (err_fd >= 0) close(err_fd);
+
+    pthread_join(out_t, NULL);
+    pthread_join(err_t, NULL);
+    if (cap) {
+        cap->stdout_captured = out_d->captured;
+        cap->stdout_total = out_d->total;
+        cap->stderr_captured = err_d->captured;
+        cap->stderr_total = err_d->total;
+        pthread_mutex_lock(&g_ci_missing_mu);
+        snprintf(cap->missing_called, sizeof cap->missing_called, "%s", g_ci_missing_called);
+        pthread_mutex_unlock(&g_ci_missing_mu);
+    }
+    pthread_mutex_destroy(&out_d->mu);
+    pthread_mutex_destroy(&err_d->mu);
+    free(out_d);
+    free(err_d);
+
     if (changed_cwd && prev_cwd[0]) (void)chdir(prev_cwd);
     pthread_mutex_lock(&g_ci_env_mu);
     ci_env_clear_locked();
@@ -828,8 +1014,12 @@ int henge_tl_run_ci(const char *path,
 
     int code = started ? atomic_load(&exit_code) : -1;
     if (!started) snprintf(err, errlen, "No thread for the program.");
+    else if (cap && cap->missing_called[0]) {
+        snprintf(err, errlen, "Guest invoked unsupported macOS symbol: %s", cap->missing_called);
+    }
     atomic_fetch_add(&g_ci_jobs_run, 1);
-    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s returned %d\n", path, code);
+    dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s returned %d (stdout=%zuB stderr=%zuB)\n",
+            path, code, cap ? cap->stdout_total : 0, cap ? cap->stderr_total : 0);
     atomic_store(&g_ci_in_flight, 0);
     pthread_mutex_unlock(&g_ci_mu);
     return code;

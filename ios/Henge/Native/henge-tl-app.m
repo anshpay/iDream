@@ -160,18 +160,28 @@ void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
     @autoreleasepool {
-        if (atomic_load(&henge_tl_ran)) return snprintf(err, errlen, "One Mac app per launch: quit Henge (swipe it away) and open it again."), -1;
-        int vm = henge_vm_state();
-        if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
+        if (atomic_load(&henge_tl_ran) || !henge_jit_claim_owner(HENGE_JIT_OWNER_TL_APP))
+            return snprintf(err, errlen, "Another Mac VM, app, or CI worker already owns the JIT region in this launch: quit Henge and open it again."), -1;
         HengeDualMapping *jit = henge_ios_jit_get_mapping();
-        if (!jit || !jit->rw_addr || !jit->rx_addr) return snprintf(err, errlen, "Turn on JIT first."), -1;
-        if (jit->size < (size_t)400 << 20) return snprintf(err, errlen, "The JIT region is too small (Settings > Performance > Code cache: 1 GB or more)."), -1;
+        if (!jit || !jit->rw_addr || !jit->rx_addr) {
+            henge_jit_release_owner(HENGE_JIT_OWNER_TL_APP);
+            return snprintf(err, errlen, "Turn on JIT first."), -1;
+        }
+        if (jit->size < (size_t)400 << 20) {
+            henge_jit_release_owner(HENGE_JIT_OWNER_TL_APP);
+            return snprintf(err, errlen, "The JIT region is too small (Settings > Performance > Code cache: 1 GB or more)."), -1;
+        }
         /* Google Chrome runs a renderer and a storage helper beside the browser, each with its own copy of Chrome's
            code (about 250 MB): four copies need the largest code cache. */
-        if (is_branded_chrome(@(app_path)) && jit->size < (size_t)1400 << 20)
+        if (is_branded_chrome(@(app_path)) && jit->size < (size_t)1400 << 20) {
+            henge_jit_release_owner(HENGE_JIT_OWNER_TL_APP);
             return snprintf(err, errlen, "Google Chrome needs the largest code cache (Settings > Performance > Code cache: 1.5 GB). Chromium runs in less."), -1;
+        }
         HengeTlInfo info;
-        if (henge_tl_info(app_path, &info, err, errlen)) return -1;
+        if (henge_tl_info(app_path, &info, err, errlen)) {
+            henge_jit_release_owner(HENGE_JIT_OWNER_TL_APP);
+            return -1;
+        }
         static TlHost host;
         memset(&host, 0, sizeof host);
         size_t keep = (size_t)16 << 20; /* the region's start stays QEMU's way of finding it; the rest is the app's */

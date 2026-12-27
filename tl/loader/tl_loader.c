@@ -213,10 +213,13 @@ typedef struct TlMissing {
     int called;
 } TlMissing;
 
-/* Reached through a missing symbol's stub: stops the program, or (soft_missing) returns 0, said once per symbol. */
+/* Reached through a missing symbol's stub: fails closed via on_missing_call if set, else stops or (soft_missing) returns 0. */
 static uint64_t tl_missing_called(TlMissing *m) {
     if (!__atomic_exchange_n(&m->called, 1, __ATOMIC_RELAXED))
-        tl_log("called a missing symbol: %s%s", m->name, g_host && g_host->soft_missing ? " (returns 0)" : "");
+        tl_log("called a missing symbol: %s%s", m->name,
+               g_host && g_host->on_missing_call ? " (failing guest)" :
+               g_host && g_host->soft_missing ? " (returns 0)" : "");
+    if (g_host && g_host->on_missing_call) g_host->on_missing_call(m->name);
     if (g_host && g_host->soft_missing) return 0;
     fflush(NULL);
     abort();
@@ -2944,17 +2947,41 @@ static void reset_image_rec(TlImage *im) {
     im->visiting = 0;
 }
 
+static int image_can_reset_rec(TlImage *im) {
+    if (!im) return 0;
+    if (im->visiting) return 1;
+    im->visiting = 1;
+    int ok = im->has_clean_snap ? 1 : 0;
+    for (int i = 0; ok && i < im->ndeps; i++) {
+        if (im->deps[i].tl && !image_can_reset_rec(im->deps[i].tl)) ok = 0;
+    }
+    im->visiting = 0;
+    return ok;
+}
+
 int tl_image_runs(const TlImage *im) { return im ? im->run_count : 0; }
 int tl_image_has_snapshot(const TlImage *im) { return im ? im->has_clean_snap : 0; }
+
+int tl_image_can_reset(TlImage *im) {
+    if (!im) return 0;
+    pthread_mutex_lock(&g_lock);
+    int ok = image_can_reset_rec(im);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
 
 int tl_reset_image(TlImage *im) {
     if (!im) return 0;
     pthread_mutex_lock(&g_lock);
+    if (!image_can_reset_rec(im)) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     reset_image_rec(im);
     int defer = g_host ? g_host->defer_init : 0;
     pthread_mutex_unlock(&g_lock);
     if (!defer) run_initializers(im);
-    return im->has_clean_snap ? 1 : 0;
+    return 1;
 }
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
@@ -5148,7 +5175,7 @@ void *tl_runtime_lookup(const char *sym) {
         for (size_t i = 0; i < sizeof sandbox / sizeof *sandbox; i++)
             if (!strcmp(sym, sandbox[i])) return (void *)rt_sandbox_ok;
     }
-    if (g_host && g_host->processes_as_threads) {
+    if (g_host && (g_host->processes_as_threads || g_host->environ_ptr)) {
         if (!strcmp(sym, "__NSGetArgc")) return (void *)rt__NSGetArgc;
         if (!strcmp(sym, "__NSGetArgv")) return (void *)rt__NSGetArgv;
         if (!strcmp(sym, "__NSGetEnviron")) return (void *)rt__NSGetEnviron;

@@ -146,6 +146,18 @@ HENGE_EXPORT void henge_ios_jit_log_footprint(const char *tag);
  */
 HENGE_EXPORT size_t henge_ios_available_memory(void);
 
+/* Single atomic JIT region owner shared across VM, single CLI, AppKit, and CI worker modes. */
+enum HengeJitOwner {
+    HENGE_JIT_OWNER_NONE = 0,
+    HENGE_JIT_OWNER_VM = 1,
+    HENGE_JIT_OWNER_TL_SINGLE = 2,
+    HENGE_JIT_OWNER_TL_APP = 3,
+    HENGE_JIT_OWNER_TL_CI = 4,
+};
+HENGE_EXPORT bool henge_jit_claim_owner(int owner);
+HENGE_EXPORT void henge_jit_release_owner(int owner);
+HENGE_EXPORT int henge_jit_current_owner(void);
+
 #ifdef __cplusplus
 }
 #endif

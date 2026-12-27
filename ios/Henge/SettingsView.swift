@@ -270,7 +270,7 @@ struct SettingsView: View {
                         }
                     ))
                     LabeledContent(L10n.text("Status"), value: ciWorker.isListening ? L10n.text("Listening on 127.0.0.1:2727") : L10n.text("Stopped"))
-                    Text(L10n.text("Allows a USB-paired host (via iproxy and the per-device token in Documents/CI/.token) to run native arm64 macOS CLI jobs and keeps the screen awake while enabled."))
+                    Text(L10n.text("For trusted USB-paired CI workloads only (native binaries run in-process inside iDream's iOS sandbox). Authenticates via Library/Application Support/CIWorker/.token and keeps the screen awake while enabled."))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
