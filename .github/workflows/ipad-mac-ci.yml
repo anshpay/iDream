@@ -24,14 +24,35 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           ipad-exec "/Documents/Mac Apps/Hello (C)"
 
-      - name: Run Native Apple Silicon jq (arm64 macOS) on A12Z iPad
+      - name: Run Native Apple Silicon jq (arm64 macOS) — Version, Stdin, Env & Exit Code
         shell: bash
         run: |
+          set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
-          ipad-exec "/Documents/Mac Apps/jq-macos-arm64" -- ${{ inputs.jq_expr }}
+          ipad-exec /tmp/mac-test-bins/jq-macos-arm64 -- ${{ inputs.jq_expr }}
+          OUT=$(printf '{"runner":"ipad-a12z","vals":[10,20,30,40]}' | ipad-exec -e "CI_RUN_ID=${GITHUB_RUN_ID}" /tmp/mac-test-bins/jq-macos-arm64 -- -c '{runner, sum: (.vals|add), run_id: env.CI_RUN_ID}')
+          echo "jq transform output: $OUT"
+          echo "$OUT" | grep -q '"sum":100'
+          set +e
+          ipad-exec --no-stdin /tmp/mac-test-bins/jq-macos-arm64 -- -e -n 'false'
+          RC=$?
+          set -e
+          echo "jq -e false returned exit code: $RC"
+          test "$RC" -eq 1
 
-      - name: Run Native Apple Silicon ripgrep (arm64 macOS) on A12Z iPad
+      - name: Run Native Apple Silicon ripgrep (arm64 macOS) — Version & Regex Search
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec --no-stdin /tmp/mac-test-bins/rg-macos-arm64 -- --version
+          printf 'alpha=1\nbeta=2\nERROR_MARKER=a12z_ok\ngamma=3\n' > /tmp/ci-rg-sample.txt
+          MATCH=$(ipad-exec --no-stdin --push /tmp/ci-rg-sample.txt:/Documents/CI/work/ci-rg-sample.txt /tmp/mac-test-bins/rg-macos-arm64 -- 'ERROR_MARKER=[a-z0-9_]+' /Documents/CI/work/ci-rg-sample.txt)
+          echo "rg match: $MATCH"
+          echo "$MATCH" | grep -q 'ERROR_MARKER=a12z_ok'
+
+      - name: Post-Run iPad Telemetry
         shell: bash
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          ipad-exec "/Documents/Mac Apps/rg-macos-arm64" -- --version
+          ipad-exec --health
