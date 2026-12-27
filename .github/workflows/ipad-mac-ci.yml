@@ -51,6 +51,16 @@ jobs:
           echo "rg match: $MATCH"
           echo "$MATCH" | grep -q 'ERROR_MARKER=a12z_ok'
 
+      - name: Run Native Apple Silicon fd (arm64 macOS) — Version & Filesystem Walk
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          ipad-exec --no-stdin /tmp/mac-test-bins/fd-macos-arm64 -- --version
+          FOUND=$(ipad-exec --no-stdin /tmp/mac-test-bins/fd-macos-arm64 -- --max-depth 1 'ci-rg-sample' /Documents/CI/work)
+          echo "fd found: $FOUND"
+          echo "$FOUND" | grep -q 'ci-rg-sample.txt'
+
       - name: Post-Run iPad Telemetry
         shell: bash
         run: |
