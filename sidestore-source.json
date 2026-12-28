@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.20",
+          "buildVersion": "325",
+          "date": "2026-12-28T06:38:58Z",
+          "localizedDescription": "iDream v0.0.20 (build 325): 10x concurrent CIWorker capacity, isolated per-job workspaces, POST /fence mutable_epoch, canonical @-dep freshness, OOM traversal propagation, and re-export cycle guards.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.20/iDream-v0.0.20-build325.ipa",
+          "size": 17294969,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.19",
           "buildVersion": "322",
           "date": "2026-12-27T21:05:43Z",
