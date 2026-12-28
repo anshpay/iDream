@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.24",
+          "buildVersion": "334",
+          "date": "2026-12-28T09:17:04Z",
+          "localizedDescription": "iDream v0.0.24 (build 334): worker-thread exit() isolation, dyld/C++/signal persistent-callback fencing, disjoint 16+16 MiB inbound/outbound memory backpressure, cancellation-safe initializer wait, complete OOM checks, clean dirty-only resets, and guest_keys_reclaimed telemetry.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.24/iDream-v0.0.24-build334.ipa",
+          "size": 17321183,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.23",
           "buildVersion": "332",
           "date": "2026-12-28T08:45:28Z",
