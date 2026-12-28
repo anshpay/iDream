@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.22",
+          "buildVersion": "330",
+          "date": "2026-12-28T07:50:30Z",
+          "localizedDescription": "iDream v0.0.22 (build 330): reentrant export-resolver load/dlsym guard, active queued EOF disconnect and monotonic queue-expiry timer, arg/env count and payload bounds, explicit pre_dispatch response markers, and jobs_run counter fix.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.22/iDream-v0.0.22-build330.ipa",
+          "size": 17308301,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.21",
           "buildVersion": "328",
           "date": "2026-12-28T07:08:45Z",
