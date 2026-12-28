@@ -124,6 +124,7 @@ static TlImage *g_active_exec; /* currently executing ns == 0 main image */
 static uint64_t g_next_image_id; /* monotonic image identity preventing allocator pointer reuse collisions */
 static uint64_t g_ci_run_gen; /* incremented per top-level ns == 0 load for cross-job dlopen binding freshness */
 static int g_loading_is_dlopen; /* 1 while load_and_link() is loading a dynamic library (!allow_defer) */
+static _Thread_local int g_in_load_and_link; /* 1 on thread holding g_lock inside load_and_link() */
 static TlImage *g_pending[512];
 static int g_npending;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -924,6 +925,7 @@ static uint64_t image_export(TlImage *im, const char *sym, int *found) {
     uint64_t kind = e.flags & EXPORT_SYMBOL_FLAGS_KIND_MASK;
     if (kind == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) { ret = e.value; goto out; }
     if (e.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) {
+        im->dirty = 1;
         uint64_t (*resolver)(void) = (void *)(im->base + e.other);
         ret = resolver();
         goto out;
@@ -3247,9 +3249,17 @@ static void rollback_batch(TlImage **batch, int n) {
     detach_and_release_batch(batch, n);
 }
 
-/* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
-static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
-    pthread_mutex_lock(&g_lock);
+static void load_lock_cleanup(void *arg) {
+    (void)arg;
+    g_in_load_and_link = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* Body of load_and_link(), called strictly with g_lock held and g_in_load_and_link == 1. */
+static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
+                                     TlVisitSet *init_order, int *run_init_out,
+                                     char *err, size_t errlen) {
+    *run_init_out = 0;
     g_npending = 0;
     g_loading_ns = ns;
     g_loading_is_dlopen = !allow_defer;
@@ -3261,7 +3271,6 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     char real[PATH_MAX];
     if (!realpath(path, real)) {
         set_err(err, errlen, "cannot find %s", path);
-        pthread_mutex_unlock(&g_lock);
         return NULL;
     }
     TlImage *exe = load_one(real, err, errlen);
@@ -3270,13 +3279,11 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     memcpy(batch, g_pending, (size_t)n * sizeof *batch);
     if (!exe) {
         rollback_batch(batch, n);
-        pthread_mutex_unlock(&g_lock);
         return NULL;
     }
     for (int i = 0; i < n; i++) {
         if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
             rollback_batch(batch, n);
-            pthread_mutex_unlock(&g_lock);
             return NULL;
         }
     }
@@ -3300,14 +3307,12 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
         if (g_host->require_snapshot) {
             set_err(err, errlen, "%s: Objective-C image cannot be safely snapshotted/reset for multi-run CI", paths[0]);
             rollback_batch(batch, n);
-            pthread_mutex_unlock(&g_lock);
             return NULL;
         }
         void (*map)(unsigned, const char *const *, const struct mach_header *const *) = dlsym(RTLD_DEFAULT, "_objc_map_images");
         if (!map) {
             rollback_batch(batch, n);
             set_err(err, errlen, "this host's Objective-C runtime cannot take images (needs iOS 16 or macOS 13)");
-            pthread_mutex_unlock(&g_lock);
             return NULL;
         }
         map((unsigned)nobjc, paths, mhs);
@@ -3354,18 +3359,14 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
             if (!batch[i]->has_clean_snap) {
                 set_err(err, errlen, "%s: writable segments exceed snapshot budget or failed allocation; rejected before init", batch[i]->path);
                 rollback_batch(batch, n);
-                pthread_mutex_unlock(&g_lock);
                 return NULL;
             }
         }
     }
     int defer = allow_defer && g_host->defer_init;
-    TlVisitSet init_order;
-    visit_init(&init_order);
-    if (!defer && prepare_init_order(exe, &init_order) != 0) {
+    if (!defer && prepare_init_order(exe, init_order) != 0) {
         set_err(err, errlen, "%s: out of memory preparing initializer order", exe->path);
         rollback_batch(batch, n);
-        pthread_mutex_unlock(&g_lock);
         return NULL;
     }
     if (!allow_defer && ns == 0) {
@@ -3377,9 +3378,7 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
         if (g_nactive_dlopen + need > (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
             set_err(err, errlen, "active dynamic library registry capacity exceeded (%d/%zu)",
                     g_nactive_dlopen + need, sizeof g_active_dlopen / sizeof *g_active_dlopen);
-            visit_free(&init_order);
             rollback_batch(batch, n);
-            pthread_mutex_unlock(&g_lock);
             return NULL;
         }
         if (exe) {
@@ -3391,8 +3390,30 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
             (void)record_active_dlopen_locked(batch[i]);
         }
     }
-    pthread_mutex_unlock(&g_lock);
-    if (!defer) run_initializers_prepared(&init_order);
+    *run_init_out = !defer;
+    return exe;
+}
+
+/* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
+static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
+    if (g_in_load_and_link) {
+        set_err(err, errlen, "%s: reentrant dynamic load during active image binding is not supported",
+                path ? path : "(null)");
+        return NULL;
+    }
+    TlVisitSet init_order;
+    visit_init(&init_order);
+    int run_init = 0;
+    TlImage *exe = NULL;
+    pthread_mutex_lock(&g_lock);
+    g_in_load_and_link = 1;
+    pthread_cleanup_push(load_lock_cleanup, NULL);
+    pthread_cleanup_push(visit_free_cleanup, &init_order);
+    exe = load_and_link_locked(path, ns, allow_defer, &init_order, &run_init, err, errlen);
+    pthread_cleanup_pop(0);
+    pthread_cleanup_pop(1);
+    if (exe && run_init) run_initializers_prepared(&init_order);
+    else visit_free(&init_order);
     return exe;
 }
 
@@ -3588,8 +3609,10 @@ int tl_reset_image(TlImage *im) {
 }
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
-    g_host = host;
-    g_reexport_depth = 0;
+    if (!g_in_load_and_link) {
+        g_host = host;
+        g_reexport_depth = 0;
+    }
     return load_and_link(path, 0, 1, err, errlen);
 }
 
@@ -3897,11 +3920,11 @@ static void *rt_dlsym(void *handle, const char *name) {
             }
             TlImage *dls[512];
             int ndl = 0;
-            pthread_mutex_lock(&g_lock);
+            if (!g_in_load_and_link) pthread_mutex_lock(&g_lock);
             ndl = g_nactive_dlopen;
             if (ndl > 512) ndl = 512;
             for (int i = 0; i < ndl; i++) dls[i] = g_active_dlopen[i];
-            pthread_mutex_unlock(&g_lock);
+            if (!g_in_load_and_link) pthread_mutex_unlock(&g_lock);
             for (int i = 0; i < ndl; i++) {
                 v = image_lookup_graph_rec(dls[i], sym, &found, &vs);
                 if (found) { visit_free(&vs); return (void *)v; }

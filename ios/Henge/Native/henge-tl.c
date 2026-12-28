@@ -1316,9 +1316,16 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
 
-    int code = started ? atomic_load(&exit_code) : -1;
-    if (!started) snprintf(err, errlen, "No thread for the program.");
-    else if (cap && cap->missing_called[0]) {
+    if (!started) {
+        snprintf(err, errlen, "No thread for the program.");
+        dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s failed to spawn guest thread\n", path);
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
+    }
+
+    int code = atomic_load(&exit_code);
+    if (cap && cap->missing_called[0]) {
         snprintf(err, errlen, "Guest invoked unsupported macOS symbol: %s", cap->missing_called);
     }
     atomic_fetch_add(&g_ci_jobs_run, 1);
