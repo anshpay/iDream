@@ -849,32 +849,57 @@ static void *gss_override(const char *sym) {
     return NULL;
 }
 
-/* An exported symbol of a guest image, following re-exports. */
+typedef struct TlReexportFrame {
+    const TlImage *im;
+    const char *sym;
+} TlReexportFrame;
+
+static _Thread_local TlReexportFrame g_reexport_stack[64];
+static _Thread_local int g_reexport_depth;
+
+/* An exported symbol of a guest image, following re-exports (cycle-guarded). */
 static uint64_t image_export(TlImage *im, const char *sym, int *found) {
-    if (im && im->path && strstr(im->path, "libsteam_api")) {
+    if (!im || !sym) { *found = 0; return 0; }
+    if (g_reexport_depth >= (int)(sizeof g_reexport_stack / sizeof *g_reexport_stack)) {
+        *found = 0;
+        return 0;
+    }
+    for (int i = 0; i < g_reexport_depth; i++) {
+        if (g_reexport_stack[i].im == im && !strcmp(g_reexport_stack[i].sym, sym)) {
+            *found = 0;
+            return 0;
+        }
+    }
+    g_reexport_stack[g_reexport_depth].im = im;
+    g_reexport_stack[g_reexport_depth].sym = sym;
+    g_reexport_depth++;
+    uint64_t ret = 0;
+    if (im->path && strstr(im->path, "libsteam_api")) {
         void *s = steam_override(sym);
         if (s) {
             static int steam_hook_n;
             if (steam_hook_n < 32) { steam_hook_n++; tl_log("steamworks: hooked %s", sym); }
             *found = 1;
-            return (uint64_t)s;
+            ret = (uint64_t)s;
+            goto out;
         }
     }
-    if (!g_gss_skip_log && im && im->path && strstr(im->path, "libGameServicesSteam")) {
+    if (!g_gss_skip_log && im->path && strstr(im->path, "libGameServicesSteam")) {
         void *s = gss_override(sym);
         if (s) {
             static int gss_hook_n;
             if (gss_hook_n < 32) { gss_hook_n++; tl_log("gss: hooked export %s", sym); }
             *found = 1;
-            return (uint64_t)s;
+            ret = (uint64_t)s;
+            goto out;
         }
     }
     TlExport e = trie_find(im->trie, im->trie_size, sym);
-    if (e.found && !g_gss_skip_log && im && im->path && strstr(im->path, "libGameServicesSteam")) {
+    if (e.found && !g_gss_skip_log && im->path && strstr(im->path, "libGameServicesSteam")) {
         static int gss_exp_n;
         if (gss_exp_n < 64) { gss_exp_n++; tl_log("gss: export lookup %s", sym); }
     }
-    if (e.found && im && im->path && strstr(im->path, "libsteam_api")) {
+    if (e.found && im->path && strstr(im->path, "libsteam_api")) {
         static int steam_miss_exp;
         if (steam_miss_exp < 128) { steam_miss_exp++; tl_log("steamworks: UNHOOKED export %s", sym); }
     }
@@ -884,21 +909,28 @@ static uint64_t image_export(TlImage *im, const char *sym, int *found) {
             if (!im->deps[i].reexport) continue;
             int f = 0;
             uint64_t v = resolve_in_dep(im, i + 1, sym, &f);
-            if (f) { *found = 1; return v; }
+            if (f) { *found = 1; ret = v; goto out; }
         }
         *found = 0;
-        return 0;
+        ret = 0;
+        goto out;
     }
     *found = 1;
-    if (e.flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
-        return resolve_in_dep(im, (int)e.other, e.import && *e.import ? e.import : sym, found);
+    if (e.flags & EXPORT_SYMBOL_FLAGS_REEXPORT) {
+        ret = resolve_in_dep(im, (int)e.other, e.import && *e.import ? e.import : sym, found);
+        goto out;
+    }
     uint64_t kind = e.flags & EXPORT_SYMBOL_FLAGS_KIND_MASK;
-    if (kind == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) return e.value;
+    if (kind == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) { ret = e.value; goto out; }
     if (e.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) {
         uint64_t (*resolver)(void) = (void *)(im->base + e.other);
-        return resolver();
+        ret = resolver();
+        goto out;
     }
-    return (uint64_t)(im->base + e.value);
+    ret = (uint64_t)(im->base + e.value);
+out:
+    g_reexport_depth--;
+    return ret;
 }
 
 /* ---- Chromium-family code run as one process ----
@@ -2217,11 +2249,12 @@ static uint64_t image_lookup_graph_rec(TlImage *im, const char *sym, int *found,
 }
 
 static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
-                            int *used_pending, int *used_main, int *used_dlopen, int *used_host) {
+                            int *used_pending, int *used_main, int *used_dlopen, int *used_host, int *overflow_out) {
     if (used_pending) *used_pending = 0;
     if (used_main) *used_main = 0;
     if (used_dlopen) *used_dlopen = 0;
     if (used_host) *used_host = 0;
+    if (overflow_out) *overflow_out = 0;
     if (g_loading_ns == 0) {
         TlVisitSet vs;
         visit_init(&vs);
@@ -2229,6 +2262,7 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
         if (requester) {
             v = image_lookup_graph_rec(requester, sym, found, &vs);
             if (*found) { visit_free(&vs); return v; }
+            if (vs.overflow) { if (overflow_out) *overflow_out = 1; visit_free(&vs); *found = 0; return 0; }
         }
         for (int i = 0; i < g_npending; i++) {
             v = image_lookup_graph_rec(g_pending[i], sym, found, &vs);
@@ -2237,6 +2271,7 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
                 visit_free(&vs);
                 return v;
             }
+            if (vs.overflow) { if (overflow_out) *overflow_out = 1; visit_free(&vs); *found = 0; return 0; }
         }
         if (g_main) {
             v = image_lookup_graph_rec(g_main, sym, found, &vs);
@@ -2245,6 +2280,7 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
                 visit_free(&vs);
                 return v;
             }
+            if (vs.overflow) { if (overflow_out) *overflow_out = 1; visit_free(&vs); *found = 0; return 0; }
         }
         for (int i = 0; i < g_nactive_dlopen; i++) {
             v = image_lookup_graph_rec(g_active_dlopen[i], sym, found, &vs);
@@ -2253,6 +2289,7 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
                 visit_free(&vs);
                 return v;
             }
+            if (vs.overflow) { if (overflow_out) *overflow_out = 1; visit_free(&vs); *found = 0; return 0; }
         }
         visit_free(&vs);
         uint64_t hv = host_symbol(RTLD_DEFAULT, NULL, sym, found);
@@ -2267,8 +2304,9 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
     return host_symbol(RTLD_DEFAULT, NULL, sym, found);
 }
 
-static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *found) {
+static uint64_t resolve_in_dep_checked(TlImage *im, int ordinal, const char *sym, int *found, int *overflow_out) {
     *found = 0;
+    if (overflow_out) *overflow_out = 0;
     if (ordinal == BIND_SPECIAL_DYLIB_SELF) return image_export(im, sym, found);
     if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE) {
         if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
@@ -2278,8 +2316,9 @@ static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *f
         return main_of(im->ns) ? image_export(main_of(im->ns), sym, found) : 0;
     }
     if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP) {
-        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0;
-        uint64_t v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host);
+        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0, ov = 0;
+        uint64_t v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host, &ov);
+        if (ov) { if (overflow_out) *overflow_out = 1; return 0; }
         if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
             if (used_pending || used_main || used_dlopen || used_host || !*found) {
                 im->has_main_bind = 1;
@@ -2295,8 +2334,9 @@ static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *f
     if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
         uint64_t v = host_symbol(RTLD_DEFAULT, NULL, sym, found);
         if (*found) return v;
-        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0;
-        v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host);
+        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0, ov = 0;
+        v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host, &ov);
+        if (ov) { if (overflow_out) *overflow_out = 1; return 0; }
         if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
             if (used_pending || used_main || used_dlopen || used_host || !*found) {
                 im->has_main_bind = 1;
@@ -2322,6 +2362,10 @@ static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *f
     return host_symbol(dep->handle, dep->install_name, sym, found);
 }
 
+static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *found) {
+    return resolve_in_dep_checked(im, ordinal, sym, found, NULL);
+}
+
 static void tl_stub_binder(void) { abort(); } /* old binaries name it; every lazy pointer is bound up front here */
 
 /* While binding: whether the import being bound is reached through the image's call stubs (1, a function), never
@@ -2332,8 +2376,12 @@ int tl_binding_links_appkit_classes(void) { return g_binding_static_appkit; }
 
 static int resolve_import(TlImage *im, int ordinal, const char *sym, int weak, uint64_t *out, char *err, size_t errlen) {
     if (!strcmp(sym, "dyld_stub_binder")) { *out = (uint64_t)&tl_stub_binder; return 0; }
-    int found = 0;
-    uint64_t v = resolve_in_dep(im, ordinal, sym, &found);
+    int found = 0, overflow = 0;
+    uint64_t v = resolve_in_dep_checked(im, ordinal, sym, &found, &overflow);
+    if (overflow) {
+        set_err(err, errlen, "%s: out of memory resolving %s", im->path, sym);
+        return -1;
+    }
     if (found) { *out = v; return 0; }
     /* A missing weak import is normally 0, for code that tests its address. Soft: a stand-in like any other, since
        code that checks the OS version instead (@available, and the host here is new) would use 0 and crash. */
@@ -2828,10 +2876,14 @@ extern char ***_NSGetEnviron(void);
 extern char **_NSGetProgname(void);
 
 static void run_initializers_rec(TlImage *im, TlVisitSet *vs) {
-    if (!visit_mark(vs, im)) return;
-    for (int i = 0; i < im->ndeps; i++)
-        if (im->deps[i].tl) run_initializers_rec(im->deps[i].tl, vs);
-    if (im->initialized) return;
+    if (!visit_mark(vs, im) || vs->overflow) return;
+    for (int i = 0; i < im->ndeps; i++) {
+        if (im->deps[i].tl) {
+            run_initializers_rec(im->deps[i].tl, vs);
+            if (vs->overflow) return;
+        }
+    }
+    if (im->initialized || vs->overflow) return;
     im->dirty = 1;
     im->initialized = 1;
     if (has_objc(im)) {
@@ -2865,12 +2917,15 @@ static void run_initializers_rec(TlImage *im, TlVisitSet *vs) {
     });
 }
 
-static void run_initializers(TlImage *im) {
+static int run_initializers(TlImage *im) {
     TlVisitSet vs;
     visit_init(&vs);
+    int failed = 0;
     pthread_cleanup_push(visit_free_cleanup, &vs);
     run_initializers_rec(im, &vs);
+    failed = vs.overflow;
     pthread_cleanup_pop(1);
+    return failed ? -1 : 0;
 }
 
 /* ---- loading ---- */
@@ -3005,9 +3060,16 @@ static int image_entry_fresh(const TlImage *im, const TlImage *expected_main, ui
     if (im->ns == 0 && im->has_dlopen_bind && im->bound_run_gen != expected_run_gen) return 0;
     for (int i = 0; i < im->ndeps; i++) {
         const TlDep *dep = &im->deps[i];
-        if (dep->weak && dep->no_library && dep->install_name && dep->install_name[0] == '@') {
-            char p[PATH_MAX];
-            if (expand_path_with_exe(im, expected_main, dep->install_name, p, sizeof p) && file_exists(p)) return 0;
+        if (!dep->install_name || dep->install_name[0] != '@') continue;
+        char p[PATH_MAX];
+        int exists = expand_path_with_exe(im, expected_main, dep->install_name, p, sizeof p) && file_exists(p);
+        if (dep->weak && dep->no_library) {
+            if (exists) return 0;
+        } else if (dep->tl) {
+            if (!exists) return 0;
+            char real[PATH_MAX];
+            const char *resolved = realpath(p, real) ? real : p;
+            if (strcmp(resolved, dep->tl->path) != 0) return 0;
         }
     }
     return 1;
@@ -3297,7 +3359,10 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     }
     int defer = allow_defer && g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
-    if (!defer) run_initializers(exe);
+    if (!defer && run_initializers(exe) != 0) {
+        set_err(err, errlen, "%s: out of memory running initializers", exe->path);
+        return NULL;
+    }
     return exe;
 }
 
@@ -3488,7 +3553,7 @@ int tl_reset_image(TlImage *im) {
     int defer = g_host ? g_host->defer_init : 0;
     pthread_mutex_unlock(&g_lock);
     if (!reset_ok) return 0;
-    if (!defer) run_initializers(im);
+    if (!defer && run_initializers(im) != 0) return 0;
     return 1;
 }
 
@@ -3557,7 +3622,14 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     }
     exe->dirty = 1;
     exe->run_count++;
-    if (g_host && g_host->defer_init) run_initializers(exe);
+    if (g_host && g_host->defer_init && run_initializers(exe) != 0) {
+        if (exe->ns != 0) {
+            for (int i = 0; i < nowned; i++) free(owned[i]);
+            free(owned);
+            free(v);
+        }
+        return -1;
+    }
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
     if (exe->ns != 0) {
@@ -3761,6 +3833,11 @@ static void *rt_dlsym(void *handle, const char *name) {
             visit_init(&vs);
             uint64_t v = image_lookup_graph_rec(g_main, sym, &found, &vs);
             if (found) { visit_free(&vs); return (void *)v; }
+            if (vs.overflow) {
+                visit_free(&vs);
+                rt_set_dlerror("%s: out of memory during symbol lookup", name);
+                return NULL;
+            }
             TlImage *dls[512];
             int ndl = 0;
             pthread_mutex_lock(&g_lock);
@@ -3771,6 +3848,11 @@ static void *rt_dlsym(void *handle, const char *name) {
             for (int i = 0; i < ndl; i++) {
                 v = image_lookup_graph_rec(dls[i], sym, &found, &vs);
                 if (found) { visit_free(&vs); return (void *)v; }
+                if (vs.overflow) {
+                    visit_free(&vs);
+                    rt_set_dlerror("%s: out of memory during symbol lookup", name);
+                    return NULL;
+                }
             }
             visit_free(&vs);
         } else {

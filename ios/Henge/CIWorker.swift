@@ -40,6 +40,7 @@ final class CIWorker: ObservableObject {
     private var totalBufferedBytes: Int = 0
     private var queuedJobs: Int = 0
     private var activeJobs: Int = 0
+    private var mutableEpoch: UInt64 = 1
     private var authToken: String = ""
     private var cacheEpoch: String = ""
 
@@ -498,6 +499,7 @@ final class CIWorker: ObservableObject {
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
         case 408: reason = "Request Timeout"
+        case 409: reason = "Conflict"
         case 413: reason = "Payload Too Large"
         case 415: reason = "Unsupported Media Type"
         case 429: reason = "Too Many Requests"
@@ -601,12 +603,43 @@ final class CIWorker: ObservableObject {
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "queued_jobs": queuedJobs,
+                "mutable_epoch": mutableEpoch,
                 "active_connections": activeConnections.count
             ]
             if isAuthorized(req.headers) {
                 payload["documents"] = docsURL.path
             }
             sendJSON((wedged || !jitAvailable) ? 503 : 200, payload, on: conn, connID: connID)
+            return
+        }
+        if req.method == "POST" && route == "/fence" {
+            guard isAuthorized(req.headers) else {
+                sendJSON(401, ["ok": false, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
+                return
+            }
+            let wedged = henge_tl_ci_wedged() != 0
+            let jitAvailable = henge_tl_ci_jit_available() != 0
+            let inFlight = (activeJobs > 0 || henge_tl_ci_in_flight() != 0)
+            if wedged || !jitAvailable || inFlight || queuedJobs > 0 {
+                sendJSON(503, [
+                    "ok": false,
+                    "wedged": wedged,
+                    "in_flight": inFlight,
+                    "queued_jobs": queuedJobs,
+                    "mutable_epoch": mutableEpoch,
+                    "error": "Worker is not idle or is wedged; cannot advance mutable fence"
+                ], on: conn, connID: connID)
+                return
+            }
+            mutableEpoch &+= 1
+            if mutableEpoch == 0 { mutableEpoch = 1 }
+            sendJSON(200, [
+                "ok": true,
+                "wedged": false,
+                "in_flight": false,
+                "queued_jobs": 0,
+                "mutable_epoch": mutableEpoch
+            ], on: conn, connID: connID)
             return
         }
         if req.method == "POST" && route == "/run" {
@@ -702,16 +735,46 @@ final class CIWorker: ObservableObject {
             let reqTimeout = (json["timeout_sec"] as? Int).map { Int32(min(max($0, 1), Int(Self.maxExecTimeoutSec))) }
                 ?? Self.defaultExecTimeoutSec
 
+            var reqMutableEpoch: UInt64? = nil
+            if let rawEpoch = json["mutable_epoch"] {
+                guard let num = rawEpoch as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      num.int64Value > 0 else {
+                    sendJSON(400, ["ok": false, "error": "Invalid 'mutable_epoch' in JSON body"], on: conn, connID: connID)
+                    return
+                }
+                let parsed = num.uint64Value
+                if parsed != self.mutableEpoch {
+                    sendJSON(409, [
+                        "ok": false,
+                        "stale_epoch": true,
+                        "mutable_epoch": self.mutableEpoch,
+                        "error": "Stale mutable_epoch; fence has advanced"
+                    ], on: conn, connID: connID)
+                    return
+                }
+                reqMutableEpoch = parsed
+            }
+
             queuedJobs += 1
             execQueue.async { [weak self] in
                 guard let self else { conn.cancel(); return }
                 var stillValid = false
+                var staleEpoch = false
                 self.queue.sync {
                     self.queuedJobs = max(0, self.queuedJobs - 1)
-                    stillValid = (self.runGeneration == generation && self.shouldRun)
-                    if stillValid {
-                        self.activeJobs += 1
+                    if let reqMutableEpoch, reqMutableEpoch != self.mutableEpoch {
+                        staleEpoch = true
+                    } else {
+                        stillValid = (self.runGeneration == generation && self.shouldRun)
+                        if stillValid {
+                            self.activeJobs += 1
+                        }
                     }
+                }
+                if staleEpoch {
+                    self.sendJSON(409, ["ok": false, "stale_epoch": true, "error": "Stale mutable_epoch before job start"], on: conn, connID: connID)
+                    return
                 }
                 guard stillValid else {
                     self.sendJSON(503, ["ok": false, "error": "CI worker stopped before job started"], on: conn, connID: connID)
