@@ -64,12 +64,14 @@ typedef struct TlHost {
     void (*image_linked)(TlImage *image);
     /* Retry POSIX file calls that fail with ENOENT after resolving path components case-insensitively (iOS APFS). */
     int case_insensitive_fs;
-    /* Snapshot writable segments after fixup so tl_reset_image() can re-run cached images cleanly. */
+    /* Snapshot writable segments after fixup so tl_reset_all_ns0_dirty() can re-run cached images cleanly. */
     int snapshot_data;
     /* Reject any image (including dlopen'd libs) that cannot be snapshotted cleanly before initialization. */
     int require_snapshot;
-    /* Defer run_initializers() from top-level tl_load()/tl_reset_image() into tl_run_main() on the guest thread. */
+    /* Defer initializers from top-level tl_load() into tl_run_main_ex() on the guest thread. */
     int defer_init;
+    /* Reject Mach-O export resolvers (EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) rather than running guest code during binding. */
+    int forbid_resolvers;
     /* Optional per-run environ pointer for ns == 0 (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
     char ***(*environ_ptr)(void);
     /* Optional fail-closed callback invoked when a guest calls a missing-symbol stub. */
@@ -105,9 +107,9 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
 int tl_image_runs(const TlImage *image);
 int tl_image_has_snapshot(const TlImage *image);
 int tl_image_needs_reset(TlImage *image);
-int tl_image_can_reset(TlImage *image);
-int tl_reset_image(TlImage *image);
 int tl_reset_all_ns0_dirty(void);
+/* Call only after all guest threads have terminated: clears active execution pins and frees deferred retired images. */
+void tl_quiesce_reap(void);
 int tl_image_is_cached(const char *path);
 int tl_image_missing_count(TlImage *image);
 

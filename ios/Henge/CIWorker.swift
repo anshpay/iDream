@@ -17,7 +17,12 @@ final class CIWorker: ObservableObject {
 
     @Published private(set) var isListening = false
 
-    private let queue = DispatchQueue(label: "com.henge.ci-worker", qos: .userInitiated)
+    private static let queueKey = DispatchSpecificKey<UInt8>()
+    private let queue: DispatchQueue = {
+        let q = DispatchQueue(label: "com.henge.ci-worker", qos: .userInitiated)
+        q.setSpecific(key: CIWorker.queueKey, value: 1)
+        return q
+    }()
     private let execQueue = DispatchQueue(label: "com.henge.ci-exec", qos: .userInitiated)
     private let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -31,6 +36,7 @@ final class CIWorker: ObservableObject {
     private static let maxEnvCount = 512
     private static let arenaLowThresholdBytes = 32 * 1024 * 1024
     private static let readTimeoutSec: TimeInterval = 15.0
+    private static let sendTimeoutSec: TimeInterval = 30.0
     private static let defaultExecTimeoutSec: Int32 = 300
     private static let maxExecTimeoutSec: Int32 = 1800
     private static let maxQueueTimeoutSec: Int = 300
@@ -112,8 +118,10 @@ final class CIWorker: ObservableObject {
     private var runGeneration: UInt64 = 0
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var queuedJobList: [ObjectIdentifier: QueuedJob] = [:]
+    private var activeSendFinishers: [ObjectIdentifier: () -> Void] = [:]
     private var totalBufferedBytes: Int = 0
     private var queuedPayloadBytes: Int = 0
+    private var totalOutboundBytes: Int = 0
     private var queuedJobs: Int = 0
     private var activeJobs: Int = 0
     private var mutableEpoch: UInt64 = 1
@@ -357,6 +365,11 @@ final class CIWorker: ObservableObject {
                 }
             }
         }
+        let sendFinishers = Array(self.activeSendFinishers.values)
+        self.activeSendFinishers.removeAll()
+        for finish in sendFinishers {
+            finish()
+        }
         let conns = Array(self.activeConnections.values)
         self.activeConnections.removeAll()
         self.totalBufferedBytes = 0
@@ -492,6 +505,7 @@ final class CIWorker: ObservableObject {
             case .failed, .cancelled:
                 cancelFlag.cancelled = true
                 self?.activeConnections.removeValue(forKey: connID)
+                self?.activeSendFinishers[connID]?()
                 if let job = self?.queuedJobList[connID] {
                     self?.cancelQueuedJobLocked(job, expired: false)
                 }
@@ -540,7 +554,7 @@ final class CIWorker: ObservableObject {
                     return
                 }
                 if let data, !data.isEmpty {
-                    if self.totalBufferedBytes + self.queuedPayloadBytes + data.count > Self.maxTotalBufferedBytes {
+                    if self.totalBufferedBytes + self.queuedPayloadBytes + self.totalOutboundBytes + data.count > Self.maxTotalBufferedBytes {
                         finishWithError(503, "Server buffer capacity exceeded", retryable: true)
                         return
                     }
@@ -705,11 +719,52 @@ final class CIWorker: ObservableObject {
         let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var resp = Data(header.utf8)
         resp.append(body)
-        conn.send(content: resp, completion: .contentProcessed { [weak self] _ in
-            if let connID {
-                self?.queue.async { self?.activeConnections.removeValue(forKey: connID) }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            self.sendPreparedLocked(resp, on: conn, connID: connID)
+        } else {
+            self.queue.async { [weak self] in
+                self?.sendPreparedLocked(resp, on: conn, connID: connID)
+            }
+        }
+    }
+
+    private func sendPreparedLocked(_ resp: Data, on conn: NWConnection, connID: ObjectIdentifier?) {
+        let key = connID ?? ObjectIdentifier(conn)
+        let respBytes = resp.count
+        var finished = false
+        var timeoutItem: DispatchWorkItem?
+        self.totalOutboundBytes += respBytes
+
+        let completeSend: () -> Void = { [weak self] in
+            guard !finished else { return }
+            finished = true
+            timeoutItem?.cancel()
+            timeoutItem = nil
+            if let self {
+                self.activeSendFinishers.removeValue(forKey: key)
+                self.totalOutboundBytes = max(0, self.totalOutboundBytes - respBytes)
+                if let connID {
+                    self.activeConnections.removeValue(forKey: connID)
+                }
             }
             conn.cancel()
+        }
+
+        let work = DispatchWorkItem {
+            completeSend()
+        }
+        timeoutItem = work
+        self.activeSendFinishers[key] = completeSend
+        self.queue.asyncAfter(deadline: .now() + Self.sendTimeoutSec, execute: work)
+
+        conn.send(content: resp, completion: .contentProcessed { [weak self] _ in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            self.queue.async {
+                completeSend()
+            }
         })
     }
 
@@ -796,6 +851,7 @@ final class CIWorker: ObservableObject {
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "queued_jobs": queuedJobs,
                 "queued_payload_bytes": queuedPayloadBytes,
+                "outbound_response_bytes": totalOutboundBytes,
                 "mutable_epoch": mutableEpoch,
                 "boot_id": bootID,
                 "active_connections": activeConnections.count
@@ -968,7 +1024,7 @@ final class CIWorker: ObservableObject {
                 + extraArgs.reduce(0) { $0 + $1.utf8.count + 64 }
                 + envMap.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count + 96 }
                 + 4096
-            if self.totalBufferedBytes + self.queuedPayloadBytes + jobPayloadBytes > Self.maxTotalBufferedBytes {
+            if self.totalBufferedBytes + self.queuedPayloadBytes + self.totalOutboundBytes + jobPayloadBytes > Self.maxTotalBufferedBytes {
                 sendJSON(429, [
                     "ok": false,
                     "pre_dispatch": true,
@@ -1225,7 +1281,22 @@ final class CIWorker: ObservableObject {
                 let jitRemaining = max(0, jitTotal - jitUsed)
                 let wedged = henge_tl_ci_wedged() != 0
                 let arenaExhausted = (rc == -3)
-                let status = (rc == -2) ? 504 : (arenaExhausted ? 503 : 200)
+                if arenaExhausted {
+                    self.sendJSON(503, [
+                        "ok": false,
+                        "pre_dispatch": true,
+                        "arena_exhausted": true,
+                        "wedged": wedged,
+                        "error": errText,
+                        "jobs_run": Int(henge_tl_ci_jobs_run()),
+                        "jit_used_bytes": jitUsed,
+                        "jit_total_bytes": jitTotal,
+                        "jit_remaining_bytes": jitRemaining,
+                        "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
+                    ], on: job.conn, connID: job.connID)
+                    return
+                }
+                let status = (rc == -2) ? 504 : 200
                 let outTrunc = capture.stdout_total > capture.stdout_captured
                 let errTrunc = capture.stderr_total > capture.stderr_captured
 
@@ -1244,7 +1315,7 @@ final class CIWorker: ObservableObject {
                     "missing_symbols_bound": Int(capture.missing_bound),
                     "missing_symbol_called": missingCalled,
                     "wedged": wedged,
-                    "arena_exhausted": arenaExhausted,
+                    "arena_exhausted": false,
                     "error": errText,
                     "jobs_run": Int(henge_tl_ci_jobs_run()),
                     "jit_used_bytes": jitUsed,
