@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.25",
+          "buildVersion": "336",
+          "date": "2026-12-28T09:42:17Z",
+          "localizedDescription": "iDream v0.0.25 (build 336): server+client relative shared-mutable path fencing (HTTP 409), SIGILL protection and dispatch finalizer/queue-specific fencing, 4-state interrupted initializer failure propagation, successful-only key-deletion accounting, and GitHub main-only hardware environment.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.25/iDream-v0.0.25-build336.ipa",
+          "size": 17319798,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.24",
           "buildVersion": "334",
           "date": "2026-12-28T09:17:04Z",
