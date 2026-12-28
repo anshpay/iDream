@@ -7,13 +7,46 @@ on:
         description: "jq filter expression evaluated natively on A12Z iPad against {\"a\":20,\"b\":22}"
         required: false
         default: ".a + .b"
+      assert_zero_jit_growth:
+        description: "Assert 0 B JIT arena growth between pre-matrix and post-matrix telemetry (for warm runs)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  pre-matrix-telemetry:
+    name: "Pre-Matrix iPad Health & Baseline Telemetry"
+    runs-on: [self-hosted, ipad-a12z-bridge]
+    timeout-minutes: 5
+    outputs:
+      jobs_run: ${{ steps.baseline.outputs.jobs_run }}
+      jit_used_bytes: ${{ steps.baseline.outputs.jit_used_bytes }}
+      boot_id: ${{ steps.baseline.outputs.boot_id }}
+    steps:
+      - name: Capture baseline iPad health
+        id: baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/opt/ipad-ci/bin:$PATH"
+          H=$(ipad-exec --health --json)
+          echo "$H"
+          python3 - "$H" "$GITHUB_OUTPUT" << 'PY'
+          import json, sys
+          h = json.loads(sys.argv[1])
+          assert h.get("ok") is True and h.get("jit_ready") is True and h.get("wedged") is False, h
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              out.write(f"jobs_run={int(h['jobs_run'])}\n")
+              out.write(f"jit_used_bytes={int(h['jit_used_bytes'])}\n")
+              out.write(f"boot_id={h.get('boot_id', '')}\n")
+          PY
+
   open-source-matrix:
     name: "A12Z Native · ${{ matrix.suite }}"
+    needs: [pre-matrix-telemetry]
     runs-on: [self-hosted, ipad-a12z-bridge]
     timeout-minutes: 10
     strategy:
@@ -173,15 +206,36 @@ jobs:
 
   telemetry-summary:
     name: "Post-Matrix iPad Health & JIT Audit"
-    needs: [open-source-matrix]
+    needs: [pre-matrix-telemetry, open-source-matrix]
     runs-on: [self-hosted, ipad-a12z-bridge]
     timeout-minutes: 5
     steps:
-      - name: Verify iPad CIWorker Health, Zero Wedge & JIT Arena
+      - name: Verify iPad CIWorker Health, Completed Commands & JIT Delta
         shell: bash
+        env:
+          PRE_JOBS_RUN: ${{ needs.pre-matrix-telemetry.outputs.jobs_run }}
+          PRE_JIT_BYTES: ${{ needs.pre-matrix-telemetry.outputs.jit_used_bytes }}
+          PRE_BOOT_ID: ${{ needs.pre-matrix-telemetry.outputs.boot_id }}
+          ASSERT_ZERO_JIT: ${{ inputs.assert_zero_jit_growth }}
         run: |
           set -euo pipefail
           export PATH="/opt/ipad-ci/bin:$PATH"
           H=$(ipad-exec --health --json)
           echo "$H"
-          python3 -c 'import json,sys; h=json.loads(sys.argv[1]); assert h["ok"] and h["jit_ready"] and not h["wedged"], h' "$H"
+          python3 - "$H" << 'PY'
+          import json, os, sys
+          h = json.loads(sys.argv[1])
+          assert h.get("ok") is True and h.get("jit_ready") is True and h.get("wedged") is False, h
+          pre_jobs = int(os.environ["PRE_JOBS_RUN"])
+          pre_jit = int(os.environ["PRE_JIT_BYTES"])
+          pre_boot = os.environ["PRE_BOOT_ID"]
+          jobs_delta = int(h["jobs_run"]) - pre_jobs
+          jit_delta = int(h["jit_used_bytes"]) - pre_jit
+          print(f"Boot ID: {pre_boot} -> {h.get('boot_id', '')}")
+          print(f"Completed native commands delta: +{jobs_delta} ({pre_jobs} -> {h['jobs_run']})")
+          print(f"JIT arena delta: {jit_delta} B ({pre_jit} -> {h['jit_used_bytes']})")
+          assert h.get("boot_id", "") == pre_boot, f"Unexpected worker restart during matrix: {pre_boot} -> {h.get('boot_id')}"
+          assert jobs_delta >= 28, f"Expected >= 28 completed native commands across 10 matrix suites, got {jobs_delta}"
+          if os.environ.get("ASSERT_ZERO_JIT", "").lower() == "true":
+              assert jit_delta == 0, f"Expected 0 B warm JIT growth, got {jit_delta} B"
+          PY

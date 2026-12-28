@@ -31,17 +31,25 @@ final class CIWorker: ObservableObject {
     private static let readTimeoutSec: TimeInterval = 15.0
     private static let defaultExecTimeoutSec: Int32 = 300
     private static let maxExecTimeoutSec: Int32 = 1800
+    private static let maxQueueTimeoutSec: Int = 300
+
+    private final class CancelFlag {
+        var cancelled = false
+    }
 
     private var listener: NWListener?
     private var started = false
     private var shouldRun = false
+    private var didBootPrune = false
     private var runGeneration: UInt64 = 0
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var totalBufferedBytes: Int = 0
+    private var queuedPayloadBytes: Int = 0
     private var queuedJobs: Int = 0
     private var activeJobs: Int = 0
     private var mutableEpoch: UInt64 = 1
     private let bootID: String = UUID().uuidString
+    private let bootDate: Date = Date()
     private var authToken: String = ""
     private var cacheEpoch: String = ""
 
@@ -103,10 +111,18 @@ final class CIWorker: ObservableObject {
         start()
     }
 
-    /// Returns true if any CI bin/work file was pruned (signals hosts via epoch rotation).
+    private static func isHexUUID32(_ name: String) -> Bool {
+        guard name.count == 32 else { return false }
+        return name.utf8.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+        }
+    }
+
+    /// Runs once per app boot. Prunes stale CI files without touching recently uploaded live workspaces or temp transfers.
     private func pruneStaleCIFiles() -> Bool {
         let fm = FileManager.default
-        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        let cutoff = bootDate.addingTimeInterval(-24 * 3600)
+        let uploadSafeCutoff = bootDate.addingTimeInterval(-600)
         var prunedCI = false
         // Remove any leftover temp stdin/capture files from prior launches/timeouts.
         let tmpDir = fm.temporaryDirectory
@@ -120,11 +136,14 @@ final class CIWorker: ObservableObject {
         // Clean legacy token and opt-in marker out of Documents/CI if present from earlier builds.
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".token"))
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".enabled"))
-        // Remove all leftover per-job isolated workspaces from prior app launches.
+        // Only prune abandoned 32-hex job workspaces strictly older than the boot upload-safety window.
         let jobsDir = ciRootURL.appendingPathComponent("jobs", isDirectory: true)
-        if let items = try? fm.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
-            for url in items {
-                try? fm.removeItem(at: url)
+        if let items = try? fm.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in items where Self.isHexUUID32(url.lastPathComponent) {
+                if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   mtime < uploadSafeCutoff {
+                    try? fm.removeItem(at: url)
+                }
             }
         }
         for workDir in [
@@ -133,12 +152,14 @@ final class CIWorker: ObservableObject {
         ] {
             if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
                 for url in items {
+                    let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                     if url.lastPathComponent.hasPrefix(".tmp-") {
-                        try? fm.removeItem(at: url)
+                        if let mtime, mtime < uploadSafeCutoff {
+                            try? fm.removeItem(at: url)
+                        }
                         continue
                     }
-                    if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                       mtime < cutoff {
+                    if let mtime, mtime < cutoff {
                         if (try? fm.removeItem(at: url)) != nil { prunedCI = true }
                     }
                 }
@@ -150,7 +171,10 @@ final class CIWorker: ObservableObject {
         ] {
             if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
                 for url in items where url.lastPathComponent.hasPrefix(".tmp-") {
-                    try? fm.removeItem(at: url)
+                    if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                       mtime < uploadSafeCutoff {
+                        try? fm.removeItem(at: url)
+                    }
                 }
                 let liveItems = items.filter { !$0.lastPathComponent.hasPrefix(".tmp-") }
                 if liveItems.count > 24 {
@@ -181,7 +205,11 @@ final class CIWorker: ObservableObject {
         self.runGeneration &+= 1
         let gen = self.runGeneration
         self.authToken = self.loadOrCreateAuthToken()
-        let pruned = self.pruneStaleCIFiles()
+        var pruned = false
+        if !self.didBootPrune {
+            self.didBootPrune = true
+            pruned = self.pruneStaleCIFiles()
+        }
         self.cacheEpoch = self.loadOrCreateCacheEpoch(forceRotate: pruned)
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -321,11 +349,21 @@ final class CIWorker: ObservableObject {
     private func handle(_ conn: NWConnection, generation: UInt64) {
         if generation != self.runGeneration || self.activeConnections.count >= Self.maxActiveConnections {
             conn.start(queue: queue)
-            sendJSON(503, ["ok": false, "error": "Too many concurrent connections"], on: conn)
+            sendJSON(503, ["ok": false, "retryable": true, "error": "Too many concurrent connections"], on: conn)
             return
         }
         let connID = ObjectIdentifier(conn)
+        let cancelFlag = CancelFlag()
         activeConnections[connID] = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                cancelFlag.cancelled = true
+                self?.activeConnections.removeValue(forKey: connID)
+            default:
+                break
+            }
+        }
         conn.start(queue: queue)
         var buffer = Data()
         var bufferedAccounted = 0
@@ -348,13 +386,15 @@ final class CIWorker: ObservableObject {
         }
         queue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
 
-        func finishWithError(_ status: Int, _ msg: String) {
+        func finishWithError(_ status: Int, _ msg: String, retryable: Bool = false) {
             guard !finished else { return }
             finished = true
             timeoutWork.cancel()
             releaseBufferAccounting()
             self.activeConnections.removeValue(forKey: connID)
-            self.sendJSON(status, ["ok": false, "error": msg], on: conn)
+            var obj: [String: Any] = ["ok": false, "error": msg]
+            if retryable { obj["retryable"] = true }
+            self.sendJSON(status, obj, on: conn)
         }
 
         func receiveMore() {
@@ -365,8 +405,8 @@ final class CIWorker: ObservableObject {
                     return
                 }
                 if let data, !data.isEmpty {
-                    if self.totalBufferedBytes + data.count > Self.maxTotalBufferedBytes {
-                        finishWithError(503, "Server buffer capacity exceeded")
+                    if self.totalBufferedBytes + self.queuedPayloadBytes + data.count > Self.maxTotalBufferedBytes {
+                        finishWithError(503, "Server buffer capacity exceeded", retryable: true)
                         return
                     }
                     buffer.append(data)
@@ -382,7 +422,7 @@ final class CIWorker: ObservableObject {
                     finished = true
                     timeoutWork.cancel()
                     releaseBufferAccounting()
-                    self.dispatch(req, on: conn, connID: connID, generation: generation)
+                    self.dispatch(req, on: conn, connID: connID, cancelFlag: cancelFlag, generation: generation)
                     return
                 case .invalid(let status, let msg):
                     finishWithError(status, msg)
@@ -590,7 +630,7 @@ final class CIWorker: ObservableObject {
         return nil
     }
 
-    private func dispatch(_ req: HTTPRequest, on conn: NWConnection, connID: ObjectIdentifier, generation: UInt64) {
+    private func dispatch(_ req: HTTPRequest, on conn: NWConnection, connID: ObjectIdentifier, cancelFlag: CancelFlag, generation: UInt64) {
         let route = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
         if req.method == "GET" && route == "/health" {
             let jitUsed = Int(henge_tl_ci_jit_used())
@@ -620,6 +660,7 @@ final class CIWorker: ObservableObject {
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "queued_jobs": queuedJobs,
+                "queued_payload_bytes": queuedPayloadBytes,
                 "mutable_epoch": mutableEpoch,
                 "boot_id": bootID,
                 "active_connections": activeConnections.count
@@ -680,11 +721,11 @@ final class CIWorker: ObservableObject {
                 return
             }
             if henge_tl_ci_jit_total() == 0 || !(JITBootstrap.prewarmed || JITBootstrap.isLive) {
-                sendJSON(503, ["ok": false, "error": "JIT prewarm not ready yet"], on: conn, connID: connID)
+                sendJSON(503, ["ok": false, "retryable": true, "error": "JIT prewarm not ready yet"], on: conn, connID: connID)
                 return
             }
             if queuedJobs >= Self.maxQueuedJobs {
-                sendJSON(429, ["ok": false, "error": "CI worker queue full (max \(Self.maxQueuedJobs) pending jobs)"], on: conn, connID: connID)
+                sendJSON(429, ["ok": false, "retryable": true, "queue_full": true, "error": "CI worker queue full (max \(Self.maxQueuedJobs) pending jobs)"], on: conn, connID: connID)
                 return
             }
             guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
@@ -752,9 +793,28 @@ final class CIWorker: ObservableObject {
 
             let reqTimeout = (json["timeout_sec"] as? Int).map { Int32(min(max($0, 1), Int(Self.maxExecTimeoutSec))) }
                 ?? Self.defaultExecTimeoutSec
+            let reqQueueTimeout = (json["queue_timeout_sec"] as? Int).map { min(max($0, 1), Self.maxQueueTimeoutSec) }
+                ?? min(60, Int(reqTimeout))
+            let enqueueTime = CFAbsoluteTimeGetCurrent()
             let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true
             let jobsCanonical = canonicalizePath(ciRootURL.appendingPathComponent("jobs", isDirectory: true).path)
             let canCleanupCwd = wantCleanupCwd && jobsCanonical.map { isWithin(cwdPath, root: $0) && cwdPath != $0 } == true
+
+            let jobPayloadBytes = (stdinData?.count ?? 0)
+                + binPath.utf8.count
+                + cwdPath.utf8.count
+                + extraArgs.reduce(0) { $0 + $1.utf8.count }
+                + envMap.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count }
+                + 4096
+            if self.totalBufferedBytes + self.queuedPayloadBytes + jobPayloadBytes > Self.maxTotalBufferedBytes {
+                sendJSON(429, [
+                    "ok": false,
+                    "retryable": true,
+                    "queue_full": true,
+                    "error": "Queued payload memory budget exceeded"
+                ], on: conn, connID: connID)
+                return
+            }
 
             var reqMutableEpoch: UInt64? = nil
             if let rawEpoch = json["mutable_epoch"] {
@@ -778,13 +838,27 @@ final class CIWorker: ObservableObject {
             }
 
             queuedJobs += 1
+            queuedPayloadBytes += jobPayloadBytes
             execQueue.async { [weak self] in
                 guard let self else { conn.cancel(); return }
+                defer {
+                    self.queue.sync {
+                        self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - jobPayloadBytes)
+                    }
+                }
                 var stillValid = false
                 var staleEpoch = false
+                var clientGone = false
+                var queueExpired = false
+                var waitedSec: TimeInterval = 0
                 self.queue.sync {
                     self.queuedJobs = max(0, self.queuedJobs - 1)
-                    if let reqMutableEpoch, reqMutableEpoch != self.mutableEpoch {
+                    waitedSec = CFAbsoluteTimeGetCurrent() - enqueueTime
+                    if cancelFlag.cancelled {
+                        clientGone = true
+                    } else if waitedSec > Double(reqQueueTimeout) {
+                        queueExpired = true
+                    } else if let reqMutableEpoch, reqMutableEpoch != self.mutableEpoch {
                         staleEpoch = true
                     } else {
                         stillValid = (self.runGeneration == generation && self.shouldRun)
@@ -792,6 +866,25 @@ final class CIWorker: ObservableObject {
                             self.activeJobs += 1
                         }
                     }
+                }
+                if clientGone {
+                    if canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                        try? FileManager.default.removeItem(atPath: cwdPath)
+                    }
+                    conn.cancel()
+                    return
+                }
+                if queueExpired {
+                    if canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                        try? FileManager.default.removeItem(atPath: cwdPath)
+                    }
+                    self.sendJSON(504, [
+                        "ok": false,
+                        "queue_timed_out": true,
+                        "wedged": false,
+                        "error": "Job expired in queue after \(Int(waitedSec))s before execution"
+                    ], on: conn, connID: connID)
+                    return
                 }
                 if staleEpoch {
                     self.sendJSON(409, ["ok": false, "stale_epoch": true, "error": "Stale mutable_epoch before job start"], on: conn, connID: connID)

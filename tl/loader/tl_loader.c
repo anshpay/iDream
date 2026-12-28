@@ -857,22 +857,23 @@ typedef struct TlReexportFrame {
 static _Thread_local TlReexportFrame g_reexport_stack[64];
 static _Thread_local int g_reexport_depth;
 
-/* An exported symbol of a guest image, following re-exports (cycle-guarded). */
+/* An exported symbol of a guest image, following re-exports (cycle-guarded, nested-load safe). */
 static uint64_t image_export(TlImage *im, const char *sym, int *found) {
     if (!im || !sym) { *found = 0; return 0; }
-    if (g_reexport_depth >= (int)(sizeof g_reexport_stack / sizeof *g_reexport_stack)) {
+    int saved_depth = g_reexport_depth;
+    if (saved_depth < 0 || saved_depth >= (int)(sizeof g_reexport_stack / sizeof *g_reexport_stack)) {
         *found = 0;
         return 0;
     }
-    for (int i = 0; i < g_reexport_depth; i++) {
+    for (int i = 0; i < saved_depth; i++) {
         if (g_reexport_stack[i].im == im && !strcmp(g_reexport_stack[i].sym, sym)) {
             *found = 0;
             return 0;
         }
     }
-    g_reexport_stack[g_reexport_depth].im = im;
-    g_reexport_stack[g_reexport_depth].sym = sym;
-    g_reexport_depth++;
+    g_reexport_stack[saved_depth].im = im;
+    g_reexport_stack[saved_depth].sym = sym;
+    g_reexport_depth = saved_depth + 1;
     uint64_t ret = 0;
     if (im->path && strstr(im->path, "libsteam_api")) {
         void *s = steam_override(sym);
@@ -929,7 +930,7 @@ static uint64_t image_export(TlImage *im, const char *sym, int *found) {
     }
     ret = (uint64_t)(im->base + e.value);
 out:
-    g_reexport_depth--;
+    g_reexport_depth = saved_depth;
     return ret;
 }
 
@@ -2875,15 +2876,34 @@ extern char ***_NSGetArgv(void);
 extern char ***_NSGetEnviron(void);
 extern char **_NSGetProgname(void);
 
-static void run_initializers_rec(TlImage *im, TlVisitSet *vs) {
-    if (!visit_mark(vs, im) || vs->overflow) return;
+static void collect_init_order_rec(TlImage *im, TlVisitSet *vs, TlVisitSet *order) {
+    if (!visit_mark(vs, im) || vs->overflow || order->overflow) return;
     for (int i = 0; i < im->ndeps; i++) {
         if (im->deps[i].tl) {
-            run_initializers_rec(im->deps[i].tl, vs);
-            if (vs->overflow) return;
+            collect_init_order_rec(im->deps[i].tl, vs, order);
+            if (vs->overflow || order->overflow) return;
         }
     }
-    if (im->initialized || vs->overflow) return;
+    (void)visit_mark(order, im);
+}
+
+static int prepare_init_order(TlImage *im, TlVisitSet *order) {
+    visit_init(order);
+    if (!im) return 0;
+    TlVisitSet vs;
+    visit_init(&vs);
+    collect_init_order_rec(im, &vs, order);
+    int failed = vs.overflow || order->overflow;
+    visit_free(&vs);
+    if (failed) {
+        visit_free(order);
+        return -1;
+    }
+    return 0;
+}
+
+static void run_one_initializer(TlImage *im) {
+    if (!im || im->initialized) return;
     im->dirty = 1;
     im->initialized = 1;
     if (has_objc(im)) {
@@ -2917,15 +2937,19 @@ static void run_initializers_rec(TlImage *im, TlVisitSet *vs) {
     });
 }
 
-static int run_initializers(TlImage *im) {
-    TlVisitSet vs;
-    visit_init(&vs);
-    int failed = 0;
-    pthread_cleanup_push(visit_free_cleanup, &vs);
-    run_initializers_rec(im, &vs);
-    failed = vs.overflow;
+static void run_initializers_prepared(TlVisitSet *order) {
+    pthread_cleanup_push(visit_free_cleanup, order);
+    for (int i = 0; i < order->count; i++) {
+        run_one_initializer(order->items[i]);
+    }
     pthread_cleanup_pop(1);
-    return failed ? -1 : 0;
+}
+
+static int run_initializers(TlImage *im) {
+    TlVisitSet order;
+    if (prepare_init_order(im, &order) != 0) return -1;
+    run_initializers_prepared(&order);
+    return 0;
 }
 
 /* ---- loading ---- */
@@ -3226,7 +3250,6 @@ static void rollback_batch(TlImage **batch, int n) {
 /* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
 static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
     pthread_mutex_lock(&g_lock);
-    g_reexport_depth = 0;
     g_npending = 0;
     g_loading_ns = ns;
     g_loading_is_dlopen = !allow_defer;
@@ -3336,6 +3359,15 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
             }
         }
     }
+    int defer = allow_defer && g_host->defer_init;
+    TlVisitSet init_order;
+    visit_init(&init_order);
+    if (!defer && prepare_init_order(exe, &init_order) != 0) {
+        set_err(err, errlen, "%s: out of memory preparing initializer order", exe->path);
+        rollback_batch(batch, n);
+        pthread_mutex_unlock(&g_lock);
+        return NULL;
+    }
     if (!allow_defer && ns == 0) {
         int need = 0;
         if (exe && !active_dlopen_contains(exe)) need++;
@@ -3345,6 +3377,7 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
         if (g_nactive_dlopen + need > (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
             set_err(err, errlen, "active dynamic library registry capacity exceeded (%d/%zu)",
                     g_nactive_dlopen + need, sizeof g_active_dlopen / sizeof *g_active_dlopen);
+            visit_free(&init_order);
             rollback_batch(batch, n);
             pthread_mutex_unlock(&g_lock);
             return NULL;
@@ -3358,12 +3391,8 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
             (void)record_active_dlopen_locked(batch[i]);
         }
     }
-    int defer = allow_defer && g_host->defer_init;
     pthread_mutex_unlock(&g_lock);
-    if (!defer && run_initializers(exe) != 0) {
-        set_err(err, errlen, "%s: out of memory running initializers", exe->path);
-        return NULL;
-    }
+    if (!defer) run_initializers_prepared(&init_order);
     return exe;
 }
 
@@ -3560,6 +3589,7 @@ int tl_reset_image(TlImage *im) {
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
     g_host = host;
+    g_reexport_depth = 0;
     return load_and_link(path, 0, 1, err, errlen);
 }
 
@@ -3575,8 +3605,26 @@ static TlImage *load_library_in(const char *path, int ns, char *err, size_t errl
 
 extern char **environ;
 
-int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
-    if (!exe->has_main) return -1;
+int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
+                   int *loader_err, char *err, size_t errlen) {
+    if (loader_err) *loader_err = 0;
+    if (!exe || !exe->has_main) {
+        if (loader_err) *loader_err = 1;
+        set_err(err, errlen, "executable has no main entry point");
+        return -1;
+    }
+    TlVisitSet init_order;
+    visit_init(&init_order);
+    if (g_host && g_host->defer_init) {
+        pthread_mutex_lock(&g_lock);
+        int prep_rc = prepare_init_order(exe, &init_order);
+        pthread_mutex_unlock(&g_lock);
+        if (prep_rc != 0) {
+            if (loader_err) *loader_err = 1;
+            set_err(err, errlen, "%s: out of memory preparing initializers", exe->path);
+            return -1;
+        }
+    }
     /* As the kernel lays a program's start out: argv, NULL, the environment, NULL, the "apple" strings, NULL, in one
        vector. Go's runtime walks past argv's end for the environment and the executable's path; given argv alone it
        read whatever followed (no environment, then a crash on a bad path). An empty environment is this process's. */
@@ -3585,7 +3633,14 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     while (env && env[ne]) ne++;
     const char **v = calloc((size_t)argc + (size_t)ne + 4, sizeof *v);
     char **owned = calloc((size_t)argc + (size_t)ne + 2, sizeof *owned);
-    if (!v || !owned) { free(v); free(owned); return -1; }
+    if (!v || !owned) {
+        visit_free(&init_order);
+        free(v);
+        free(owned);
+        if (loader_err) *loader_err = 1;
+        set_err(err, errlen, "out of memory allocating guest argv/envp");
+        return -1;
+    }
     int nowned = 0;
     for (int i = 0; i < argc; i++) {
         char *s = strdup(argv[i] ? argv[i] : "");
@@ -3623,14 +3678,8 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     }
     exe->dirty = 1;
     exe->run_count++;
-    if (g_host && g_host->defer_init && run_initializers(exe) != 0) {
-        if (exe->ns != 0) {
-            for (int i = 0; i < nowned; i++) free(owned[i]);
-            free(owned);
-            free(v);
-        }
-        return -1;
-    }
+    if (g_host && g_host->defer_init) run_initializers_prepared(&init_order);
+    else visit_free(&init_order);
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
     if (exe->ns != 0) {
@@ -3640,10 +3689,17 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     }
     return rc;
 oom:
+    visit_free(&init_order);
     for (int i = 0; i < nowned; i++) free(owned[i]);
     free(owned);
     free(v);
+    if (loader_err) *loader_err = 1;
+    set_err(err, errlen, "out of memory duplicating guest argv/envp");
     return -1;
+}
+
+int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
+    return tl_run_main_ex(exe, argc, argv, envp, NULL, NULL, 0);
 }
 
 void *tl_image_base(const TlImage *im) { return im->base; }

@@ -687,6 +687,8 @@ typedef struct CiRunState {
     int join_rc;
     int done;
     int detached;
+    int loader_err;
+    char loader_err_msg[256];
 } CiRunState;
 
 static void *ci_run_thread(void *opaque) {
@@ -694,8 +696,11 @@ static void *ci_run_thread(void *opaque) {
     /* Publish supervised thread ID inside the child BEFORE any guest constructor or main() instruction runs. */
     g_ci_main_guest_tid = pthread_self();
     atomic_store_explicit(&g_ci_main_guest_active, 1, memory_order_release);
-    int rc = tl_run_main(s->exe, s->argc, s->argv, s->envp);
-    atomic_store(&exit_code, rc & 0xFF);
+    int rc = tl_run_main_ex(s->exe, s->argc, s->argv, s->envp,
+                            &s->loader_err, s->loader_err_msg, sizeof s->loader_err_msg);
+    if (!s->loader_err) {
+        atomic_store(&exit_code, rc & 0xFF);
+    }
     fflush(NULL);
     return NULL;
 }
@@ -1276,6 +1281,10 @@ int henge_tl_run_ci(const char *path,
         pthread_mutex_unlock(&g_ci_missing_mu);
     }
 
+    int loader_err = state->loader_err;
+    char loader_err_msg[256];
+    snprintf(loader_err_msg, sizeof loader_err_msg, "%s", state->loader_err_msg);
+
     if (changed_cwd && prev_cwd[0] && chdir(prev_cwd) != 0) restore_failed = 1;
     pthread_mutex_lock(&g_ci_env_mu);
     ci_env_clear_locked();
@@ -1297,6 +1306,14 @@ int henge_tl_run_ci(const char *path,
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -2;
+    }
+
+    if (loader_err) {
+        snprintf(err, errlen, "%s", loader_err_msg[0] ? loader_err_msg : "Loader failure before guest entry.");
+        dprintf(g_ci_log_fd >= 0 ? g_ci_log_fd : 2, "henge: ci: %s loader error: %s\n", path, err);
+        atomic_store(&g_ci_in_flight, 0);
+        pthread_mutex_unlock(&g_ci_mu);
+        return -1;
     }
 
     int code = started ? atomic_load(&exit_code) : -1;

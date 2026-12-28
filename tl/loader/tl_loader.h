@@ -98,6 +98,9 @@ void tl_adopt_ns_bundle(int ns, const char *app_path);
 void *tl_main_bundle(void);
 /* Calls the executable's main. */
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
+/* Calls the executable's main while distinguishing loader/OOM failures (*loader_err = 1) from guest exit codes. */
+int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
+                   int *loader_err, char *err, size_t errlen);
 /* Number of times tl_run_main() has started this image, dirty/reset state, and per-image missing-symbol count. */
 int tl_image_runs(const TlImage *image);
 int tl_image_has_snapshot(const TlImage *image);
