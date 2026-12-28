@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.23",
+          "buildVersion": "332",
+          "date": "2026-12-28T08:45:28Z",
+          "localizedDescription": "iDream v0.0.23 (build 332): per-job pthread_key reclamation and isolated atexit tables, rwlock + deferred quiescence image retirement and 3-state synchronized initializers, forbid_resolvers and async dispatch/XPC fencing, loader OOM + inode freshness checks, and bounded outbound CIWorker response memory.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.23/iDream-v0.0.23-build332.ipa",
+          "size": 17317910,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.22",
           "buildVersion": "330",
           "date": "2026-12-28T07:50:30Z",
