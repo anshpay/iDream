@@ -448,12 +448,30 @@ static void ci_reclaim_guest_pthread_keys(void) {
         }
     }
     pthread_mutex_unlock(&g_ci_keys_mu);
+    uint64_t deleted = 0;
     for (int i = 0; i < count; i++) {
-        (void)pthread_key_delete(to_delete[i]);
+        if (pthread_key_delete(to_delete[i]) == 0) deleted++;
     }
-    if (count > 0) {
-        atomic_fetch_add(&g_ci_keys_reclaimed, (uint64_t)count);
+    if (deleted > 0) {
+        atomic_fetch_add(&g_ci_keys_reclaimed, deleted);
     }
+}
+
+static int guest_sigaction(int sig, const struct sigaction *act, struct sigaction *oact) {
+    /* Protect tl_arm83's SIGILL handler from guest replacement while CI is active. */
+    if (atomic_load(&g_ci_job_active) && sig == SIGILL && act != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    return sigaction(sig, act, oact);
+}
+
+static void (*guest_signal(int sig, void (*func)(int)))(int) {
+    if (atomic_load(&g_ci_job_active) && sig == SIGILL) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    return signal(sig, func);
 }
 
 static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
@@ -858,6 +876,10 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         return (void *)guest_pthread_key_delete;
     if (!strcmp(symbol, "_pthread_atfork"))
         return (void *)guest_pthread_atfork;
+    if (!strcmp(symbol, "_sigaction"))
+        return (void *)guest_sigaction;
+    if (!strcmp(symbol, "_signal"))
+        return (void *)guest_signal;
     if (!strcmp(symbol, "_atexit"))
         return (void *)guest_atexit;
     if (!strcmp(symbol, "___cxa_atexit"))
@@ -902,8 +924,13 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_dispatch_source_set_registration_handler", "_dispatch_source_set_registration_handler_f",
         "_dispatch_read", "_dispatch_write",
         "_dispatch_io_create", "_dispatch_io_create_with_path", "_dispatch_io_create_with_io",
-        "_dispatch_io_read", "_dispatch_io_write",
+        "_dispatch_io_read", "_dispatch_io_write", "_dispatch_io_barrier", "_dispatch_io_close",
         "_dispatch_main",
+        "_dispatch_set_finalizer_f", "_dispatch_queue_set_specific",
+        "_dispatch_block_create", "_dispatch_block_create_with_qos_class", "_dispatch_block_notify",
+        "_dispatch_queue_create", "_dispatch_queue_create_with_target",
+        "_dispatch_workloop_create", "_dispatch_workloop_create_inactive",
+        "_dispatch_data_create",
         "_thread_create", "_thread_create_running",
         "_pthread_workqueue_additem_np",
         "_xpc_connection_set_event_handler", "_xpc_connection_send_message_with_reply",
@@ -1530,12 +1557,13 @@ int henge_tl_run_ci(const char *path,
     optreset = 1;
     opterr = 1;
     mode_t saved_umask = umask(0022);
-    /* Snapshot process signal dispositions so guest signal()/sigaction() callbacks cannot survive past quiescence. */
+    /* Snapshot all catchable process signal dispositions (including SIGILL owned by tl_arm83)
+       so no guest signal()/sigaction() callback can survive past quiescence. */
     struct sigaction saved_sigs[NSIG];
     uint8_t saved_sigs_valid[NSIG];
     memset(saved_sigs_valid, 0, sizeof saved_sigs_valid);
     for (int sig = 1; sig < NSIG; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGILL) continue;
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
         if (sigaction(sig, NULL, &saved_sigs[sig]) == 0) saved_sigs_valid[sig] = 1;
     }
     atomic_store(&exit_code, -1);

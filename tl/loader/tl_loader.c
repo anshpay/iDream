@@ -68,7 +68,7 @@ struct TlImage {
     const struct dyld_info_command *dyldinfo;
     uint64_t entryoff;
     int has_main;
-    int init_state; /* 0 = uninitialized, 1 = initializing, 2 = initialized */
+    int init_state; /* 0 = uninitialized, 1 = initializing, 2 = initialized, 3 = interrupted/failed */
     pthread_t init_thread;
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
@@ -2991,24 +2991,31 @@ static int prepare_init_order(TlImage *im, TlVisitSet *order) {
     return 0;
 }
 
+typedef struct TlInitCtx {
+    TlImage *im;
+    int completed;
+} TlInitCtx;
+
 static void init_mutex_unlock_cleanup(void *arg) {
     (void)arg;
     pthread_mutex_unlock(&g_init_lock);
 }
 
 static void init_finish_cleanup(void *arg) {
-    TlImage *im = (TlImage *)arg;
+    TlInitCtx *ctx = (TlInitCtx *)arg;
+    TlImage *im = ctx->im;
     pthread_mutex_lock(&g_init_lock);
     if (im->init_state == 1 && pthread_equal(im->init_thread, pthread_self())) {
-        im->init_state = 2;
+        im->init_state = ctx->completed ? 2 : 3;
         pthread_cond_broadcast(&g_init_cond);
     }
     pthread_mutex_unlock(&g_init_lock);
 }
 
-static void run_one_initializer(TlImage *im) {
-    if (!im) return;
+static int run_one_initializer(TlImage *im) {
+    if (!im) return 0;
     int should_run = 0;
+    int failed = 0;
     pthread_mutex_lock(&g_init_lock);
     pthread_cleanup_push(init_mutex_unlock_cleanup, NULL);
     while (im->init_state == 1) {
@@ -3018,16 +3025,20 @@ static void run_one_initializer(TlImage *im) {
         }
         pthread_cond_wait(&g_init_cond, &g_init_lock);
     }
-    if (im->init_state == 0) {
+    if (im->init_state == 3) {
+        failed = 1;
+    } else if (im->init_state == 0) {
         im->dirty = 1;
         im->init_state = 1;
         im->init_thread = pthread_self();
         should_run = 1;
     }
     pthread_cleanup_pop(1);
-    if (!should_run) return;
+    if (failed) return -1;
+    if (!should_run) return 0;
 
-    pthread_cleanup_push(init_finish_cleanup, im);
+    TlInitCtx ctx = {.im = im, .completed = 0};
+    pthread_cleanup_push(init_finish_cleanup, &ctx);
     if (has_objc(im)) {
         void (*load)(const char *, const void *) = dlsym(RTLD_DEFAULT, "_objc_load_image");
         if (load) load(im->path, im->base);
@@ -3057,15 +3068,22 @@ static void run_one_initializer(TlImage *im) {
                 ((Init)(im->base + offs[k]))(*vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
         }
     });
+    ctx.completed = 1;
     pthread_cleanup_pop(1);
+    return 0;
 }
 
-static void run_initializers_prepared(TlVisitSet *order) {
+static int run_initializers_prepared(TlVisitSet *order) {
+    int rc = 0;
     pthread_cleanup_push(visit_free_cleanup, order);
     for (int i = 0; i < order->count; i++) {
-        run_one_initializer(order->items[i]);
+        if (run_one_initializer(order->items[i]) != 0) {
+            rc = -1;
+            break;
+        }
     }
     pthread_cleanup_pop(1);
+    return rc;
 }
 
 /* ---- loading ---- */
@@ -3614,8 +3632,14 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     exe = load_and_link_locked(path, ns, allow_defer, &init_order, &run_init, err, errlen);
     pthread_cleanup_pop(0);
     pthread_cleanup_pop(1);
-    if (exe && run_init) run_initializers_prepared(&init_order);
-    else visit_free(&init_order);
+    if (exe && run_init) {
+        if (run_initializers_prepared(&init_order) != 0) {
+            set_err(err, errlen, "%s: initializer interrupted or failed", exe->path);
+            return NULL;
+        }
+    } else {
+        visit_free(&init_order);
+    }
     return exe;
 }
 
@@ -3841,8 +3865,20 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
     }
     exe->dirty = 1;
     exe->run_count++;
-    if (g_host && g_host->defer_init) run_initializers_prepared(&init_order);
-    else visit_free(&init_order);
+    if (g_host && g_host->defer_init) {
+        if (run_initializers_prepared(&init_order) != 0) {
+            if (exe->ns != 0) {
+                for (int i = 0; i < nowned; i++) free(owned[i]);
+                free(owned);
+                free(v);
+            }
+            if (loader_err) *loader_err = 1;
+            set_err(err, errlen, "%s: initializer interrupted or failed", exe->path);
+            return -1;
+        }
+    } else {
+        visit_free(&init_order);
+    }
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
     if (exe->ns != 0) {

@@ -28,7 +28,8 @@ final class CIWorker: ObservableObject {
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxRequestBytes = 8 * 1024 * 1024
-    // Disjoint hard caps: <= 16 MiB inbound+queued + <= 16 MiB outbound (<= 32 MiB total ceiling).
+    // Inbound+queued is hard-capped at 16 MiB; outbound job execution backpressures once totalOutboundBytes + 10 MiB > 15 MiB
+    // (small control/error responses bounded by maxActiveConnections=64 stay inside the remaining ~1 MiB headroom).
     private static let maxInboundAndQueuedBytes = 16 * 1024 * 1024
     private static let maxOutboundJobBytes = 15 * 1024 * 1024
     private static let maxSerializedResponseBytes = 10 * 1024 * 1024
@@ -814,6 +815,14 @@ final class CIWorker: ObservableObject {
         path == root || path.hasPrefix(root + "/")
     }
 
+    private func isSharedMutableCIPath(_ canonical: String, ciRoot: String, immutableRoot: String, jobsRoot: String) -> Bool {
+        guard isWithin(canonical, root: ciRoot) else { return false }
+        if isWithin(canonical, root: immutableRoot) || isWithin(canonical, root: jobsRoot) {
+            return false
+        }
+        return true
+    }
+
     private func resolveContainedPath(_ raw: String, allowedRoots: [String]) -> String? {
         guard !raw.isEmpty, !raw.contains("\0") else { return nil }
         let docs = docsURL.path
@@ -947,6 +956,8 @@ final class CIWorker: ObservableObject {
 
             try? FileManager.default.createDirectory(at: ciRootURL, withIntermediateDirectories: true)
             guard let ciRoot = canonicalizePath(ciRootURL.path),
+                  let immutableRoot = canonicalizePath(ciRootURL.appendingPathComponent("immutable", isDirectory: true).path),
+                  let jobsRoot = canonicalizePath(ciRootURL.appendingPathComponent("jobs", isDirectory: true).path),
                   let macAppsRoot = canonicalizePath(docsURL.appendingPathComponent("Mac Apps").path) else {
                 sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to resolve sandbox roots"], on: conn, connID: connID)
                 return
@@ -956,7 +967,9 @@ final class CIWorker: ObservableObject {
                 return
             }
 
-            let rawCwd = (json["cwd"] as? String) ?? "/Documents/CI/work"
+            let explicitCwd = json["cwd"] as? String
+            let defaultIsolatedCwd = "/Documents/CI/jobs/\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+            let rawCwd = (explicitCwd?.isEmpty == false) ? explicitCwd! : defaultIsolatedCwd
             guard let cwdPath = resolveContainedPath(rawCwd, allowedRoots: [ciRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Working directory must reside inside Documents/CI"], on: conn, connID: connID)
                 return
@@ -1033,9 +1046,20 @@ final class CIWorker: ObservableObject {
             let reqQueueTimeout = (json["queue_timeout_sec"] as? Int).map { min(max($0, 1), Self.maxQueueTimeoutSec) }
                 ?? min(60, Int(reqTimeout))
             let enqueueUptimeNs = DispatchTime.now().uptimeNanoseconds
-            let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true
-            let jobsCanonical = canonicalizePath(ciRootURL.appendingPathComponent("jobs", isDirectory: true).path)
-            let canCleanupCwd = wantCleanupCwd && jobsCanonical.map { isWithin(cwdPath, root: $0) && cwdPath != $0 } == true
+            let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true || (explicitCwd == nil || explicitCwd?.isEmpty == true)
+            let canCleanupCwd = wantCleanupCwd && isWithin(cwdPath, root: jobsRoot) && cwdPath != jobsRoot
+
+            var usesSharedMutable = isSharedMutableCIPath(binPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot)
+                || isSharedMutableCIPath(cwdPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot)
+                || (!resolvedStdinPath.isEmpty && isSharedMutableCIPath(resolvedStdinPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot))
+            if !usesSharedMutable {
+                for arg in extraArgs {
+                    if isSharedMutableCIPath(arg, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
+                        usesSharedMutable = true
+                        break
+                    }
+                }
+            }
 
             let jobPayloadBytes = (stdinData?.count ?? 0)
                 + binPath.utf8.count
@@ -1075,6 +1099,15 @@ final class CIWorker: ObservableObject {
                     return
                 }
                 reqMutableEpoch = parsed
+            } else if usesSharedMutable {
+                sendJSON(409, [
+                    "ok": false,
+                    "pre_dispatch": true,
+                    "stale_epoch": true,
+                    "mutable_epoch": self.mutableEpoch,
+                    "error": "Shared mutable /Documents/CI paths require mutable_epoch fence"
+                ], on: conn, connID: connID)
+                return
             }
 
             if cancelFlag.cancelled || self.runGeneration != generation || !self.shouldRun {
