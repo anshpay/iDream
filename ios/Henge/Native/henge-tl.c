@@ -11,6 +11,7 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -206,6 +207,11 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
 
 static _Atomic int exit_code;
 static _Atomic int g_ci_job_active = 0;
+static _Atomic int g_ci_worker_exited = 0;
+static _Atomic int g_ci_worker_exit_code = 0;
+static _Atomic uint64_t g_ci_keys_reclaimed = 0;
+static pthread_t g_ci_main_guest_tid;
+static _Atomic int g_ci_main_guest_active = 0;
 
 /* Per-job isolated atexit / __cxa_atexit / at_quick_exit / atexit_b tables so guest exit hooks
    run in LIFO order on guest exit and never leak into host libc's process-wide exit list. */
@@ -445,6 +451,9 @@ static void ci_reclaim_guest_pthread_keys(void) {
     for (int i = 0; i < count; i++) {
         (void)pthread_key_delete(to_delete[i]);
     }
+    if (count > 0) {
+        atomic_fetch_add(&g_ci_keys_reclaimed, (uint64_t)count);
+    }
 }
 
 static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
@@ -452,26 +461,63 @@ static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), voi
     return 0; /* fork() is refused in CI mode; avoid leaking handlers into host libc */
 }
 
-/* The program's exit() ends its own thread, not Henge. */
+static int ci_is_main_guest_thread(void) {
+    return atomic_load_explicit(&g_ci_main_guest_active, memory_order_acquire) &&
+           pthread_equal(pthread_self(), g_ci_main_guest_tid);
+}
+
+/* The program's exit() ends its own thread, not Henge. If called from a non-main worker thread in CI mode,
+   never run process-wide atexit finalizers under main()'s feet and preserve the worker's exit status so main()
+   returning 0 cannot mask the failure. */
 static void guest_exit(int code) {
-    atomic_store(&exit_code, code & 0xFF);
     if (atomic_load(&g_ci_job_active)) {
-        guest_cxa_finalize(NULL);
+        if (!ci_is_main_guest_thread()) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong(&g_ci_worker_exited, &expected, 1)) {
+                atomic_store(&g_ci_worker_exit_code, code & 0xFF);
+            }
+            pthread_exit(NULL);
+        }
+        atomic_store(&exit_code, code & 0xFF);
+        if (!atomic_load(&g_ci_worker_exited)) {
+            guest_cxa_finalize(NULL);
+        }
+        fflush(NULL);
+        pthread_exit(NULL);
     }
+    atomic_store(&exit_code, code & 0xFF);
     fflush(NULL);
     pthread_exit(NULL);
 }
 
 static void guest__exit(int code) {
+    if (atomic_load(&g_ci_job_active) && !ci_is_main_guest_thread()) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong(&g_ci_worker_exited, &expected, 1)) {
+            atomic_store(&g_ci_worker_exit_code, code & 0xFF);
+        }
+        pthread_exit(NULL);
+    }
     atomic_store(&exit_code, code & 0xFF);
     pthread_exit(NULL);
 }
 
 static void guest_quick_exit(int code) {
-    atomic_store(&exit_code, code & 0xFF);
     if (atomic_load(&g_ci_job_active)) {
-        ci_run_quick_atexit();
+        if (!ci_is_main_guest_thread()) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong(&g_ci_worker_exited, &expected, 1)) {
+                atomic_store(&g_ci_worker_exit_code, code & 0xFF);
+            }
+            pthread_exit(NULL);
+        }
+        atomic_store(&exit_code, code & 0xFF);
+        if (!atomic_load(&g_ci_worker_exited)) {
+            ci_run_quick_atexit();
+        }
+        pthread_exit(NULL);
     }
+    atomic_store(&exit_code, code & 0xFF);
     pthread_exit(NULL);
 }
 
@@ -679,8 +725,6 @@ typedef struct CiGuestThreadSlot {
 
 static pthread_mutex_t g_ci_threads_mu = PTHREAD_MUTEX_INITIALIZER;
 static CiGuestThreadSlot g_ci_threads[CI_MAX_GUEST_THREADS];
-static pthread_t g_ci_main_guest_tid;
-static _Atomic int g_ci_main_guest_active = 0;
 
 static int ci_mach_thread_is_dead(mach_port_t port) {
     mach_port_type_t ptype = 0;
@@ -837,7 +881,8 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         !strstr(install_name, "libSystem") &&
         strncmp(install_name, "/usr/lib/system/", 16) != 0 &&
         !strstr(install_name, "libdispatch") &&
-        !strstr(install_name, "libxpc")) {
+        !strstr(install_name, "libxpc") &&
+        !strstr(install_name, "libc++")) {
         return 0;
     }
     static const char *const blocked[] = {
@@ -863,6 +908,11 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_pthread_workqueue_additem_np",
         "_xpc_connection_set_event_handler", "_xpc_connection_send_message_with_reply",
         "_xpc_activity_register",
+        "__dyld_register_func_for_add_image", "__dyld_register_func_for_remove_image",
+        "__dyld_register_for_image_loads", "__dyld_register_for_bulk_image_loads",
+        "_notify_register_dispatch", "_pthread_introspection_hook_install",
+        "_objc_addLoadImageFunc", "_objc_addLoadImageFunc2",
+        "__ZSt13set_terminatePFvvE", "__ZSt14set_unexpectedPFvvE", "__ZSt15set_new_handlerPFvvE",
     };
     for (size_t i = 0; i < sizeof blocked / sizeof *blocked; i++) {
         if (!strcmp(symbol, blocked[i])) return 1;
@@ -996,6 +1046,7 @@ const char *henge_tl_ci_jit_owner_name(void) {
 }
 
 int henge_tl_ci_jobs_run(void) { return atomic_load(&g_ci_jobs_run); }
+uint64_t henge_tl_ci_keys_reclaimed(void) { return atomic_load(&g_ci_keys_reclaimed); }
 int henge_tl_ci_in_flight(void) { return atomic_load(&g_ci_in_flight); }
 int henge_tl_ci_wedged(void) { return atomic_load(&g_ci_wedged); }
 
@@ -1023,7 +1074,7 @@ static void *ci_run_thread(void *opaque) {
                             &s->loader_err, s->loader_err_msg, sizeof s->loader_err_msg);
     if (!s->loader_err) {
         atomic_store(&exit_code, rc & 0xFF);
-        if (atomic_load(&g_ci_job_active)) {
+        if (atomic_load(&g_ci_job_active) && !atomic_load(&g_ci_worker_exited)) {
             guest_cxa_finalize(NULL);
         }
     }
@@ -1258,7 +1309,7 @@ int henge_tl_run_ci(const char *path,
         pthread_mutex_unlock(&g_ci_mu);
         return -2;
     }
-    if (cap) cap->snapshot_reset = exe_was_dirty ? 1 : 0;
+    if (cap) cap->snapshot_reset = (exe_was_dirty || tl_image_runs(exe) > 0) ? 1 : 0;
 
     int ac = argc > 0 ? argc : 1;
     const char **av = calloc((size_t)ac + 1, sizeof(char *));
@@ -1276,34 +1327,45 @@ int henge_tl_run_ci(const char *path,
 
     const char *tmp = getenv("TMPDIR");
     const char *home_dir = (tmp && *tmp) ? tmp : "/tmp";
+    int env_ok = 1;
     pthread_mutex_lock(&g_ci_env_mu);
     ci_env_clear_locked();
-    (void)ci_env_set_locked("HOME", home_dir, 1);
-    (void)ci_env_set_locked("TMPDIR", home_dir, 1);
-    (void)ci_env_set_locked("PATH", "/usr/bin:/bin", 1);
-    if (envc > 0 && envp) {
+    if (ci_env_set_locked("HOME", home_dir, 1) != 0 ||
+        ci_env_set_locked("TMPDIR", home_dir, 1) != 0 ||
+        ci_env_set_locked("PATH", "/usr/bin:/bin", 1) != 0) {
+        env_ok = 0;
+    }
+    if (env_ok && envc > 0 && envp) {
         for (int i = 0; i < envc; i++) {
             if (!envp[i]) continue;
             const char *eq = strchr(envp[i], '=');
             if (!eq || eq == envp[i]) continue;
             size_t klen = (size_t)(eq - envp[i]);
             char *k = malloc(klen + 1);
-            if (k) {
-                memcpy(k, envp[i], klen);
-                k[klen] = '\0';
-                (void)ci_env_set_locked(k, eq + 1, 1);
-                free(k);
+            if (!k) {
+                env_ok = 0;
+                break;
+            }
+            memcpy(k, envp[i], klen);
+            k[klen] = '\0';
+            int set_rc = ci_env_set_locked(k, eq + 1, 1);
+            free(k);
+            if (set_rc != 0) {
+                env_ok = 0;
+                break;
             }
         }
     }
-    const char **ev = calloc(g_ci_env_count + 1, sizeof(char *));
+    const char **ev = env_ok ? calloc(g_ci_env_count + 1, sizeof(char *)) : NULL;
     if (ev) {
         for (size_t i = 0; i < g_ci_env_count; i++) ev[i] = g_ci_env_items[i];
+    } else {
+        ci_env_clear_locked();
     }
     pthread_mutex_unlock(&g_ci_env_mu);
     if (!ev) {
         free(av);
-        snprintf(err, errlen, "Out of memory allocating envp.");
+        snprintf(err, errlen, "Out of memory building guest environment.");
         atomic_store(&g_ci_in_flight, 0);
         pthread_mutex_unlock(&g_ci_mu);
         return -1;
@@ -1468,7 +1530,17 @@ int henge_tl_run_ci(const char *path,
     optreset = 1;
     opterr = 1;
     mode_t saved_umask = umask(0022);
+    /* Snapshot process signal dispositions so guest signal()/sigaction() callbacks cannot survive past quiescence. */
+    struct sigaction saved_sigs[NSIG];
+    uint8_t saved_sigs_valid[NSIG];
+    memset(saved_sigs_valid, 0, sizeof saved_sigs_valid);
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGILL) continue;
+        if (sigaction(sig, NULL, &saved_sigs[sig]) == 0) saved_sigs_valid[sig] = 1;
+    }
     atomic_store(&exit_code, -1);
+    atomic_store(&g_ci_worker_exited, 0);
+    atomic_store(&g_ci_worker_exit_code, 0);
     atomic_store(&g_ci_env_active, 1);
     atomic_store(&g_ci_job_active, 1);
 
@@ -1582,6 +1654,9 @@ int henge_tl_run_ci(const char *path,
     ci_reclaim_guest_pthread_keys();
     ci_atexit_clear();
     tl_quiesce_reap();
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (saved_sigs_valid[sig]) (void)sigaction(sig, &saved_sigs[sig], NULL);
+    }
     umask(saved_umask);
     fflush(NULL);
     fpurge(stdin);
@@ -1663,7 +1738,17 @@ int henge_tl_run_ci(const char *path,
     }
 
     int code = atomic_load(&exit_code);
-    if (cap && cap->missing_called[0]) {
+    if (atomic_load(&g_ci_worker_exited)) {
+        int wcode = atomic_load(&g_ci_worker_exit_code);
+        code = wcode;
+        if (cap && cap->missing_called[0]) {
+            snprintf(err, errlen, "Guest invoked unsupported macOS symbol: %s", cap->missing_called);
+        } else {
+            snprintf(err, errlen,
+                     "Guest worker thread invoked exit(%d); process-wide exit from non-main threads is unsupported in CI mode.",
+                     wcode);
+        }
+    } else if (cap && cap->missing_called[0]) {
         snprintf(err, errlen, "Guest invoked unsupported macOS symbol: %s", cap->missing_called);
     }
     atomic_fetch_add(&g_ci_jobs_run, 1);

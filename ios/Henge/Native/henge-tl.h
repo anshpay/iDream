@@ -65,6 +65,7 @@ size_t henge_tl_ci_jit_total(void);
 int henge_tl_ci_jit_available(void);
 const char *henge_tl_ci_jit_owner_name(void);
 int henge_tl_ci_jobs_run(void);
+uint64_t henge_tl_ci_keys_reclaimed(void);
 int henge_tl_ci_in_flight(void);
 int henge_tl_ci_wedged(void);
 /* A Mac app ran in this launch: no Mac can start, and no other program run, until Henge is opened again. */

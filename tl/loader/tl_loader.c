@@ -822,7 +822,6 @@ static TlExport trie_find(const uint8_t *start, uint32_t size, const char *sym) 
 #define TL_RES_FORBIDDEN_RESOLVER 2
 
 static uint64_t resolve_in_dep_checked(TlImage *im, int ordinal, const char *sym, int *found, int *res_err);
-static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *found);
 static void *guest_override(const char *install_name, const char *sym);
 static void *steam_override(const char *sym);
 static int (*g_gss_orig_init)(void *a, void *b);
@@ -2420,10 +2419,6 @@ static uint64_t resolve_in_dep_checked(TlImage *im, int ordinal, const char *sym
     return host_symbol(dep->handle, dep->install_name, sym, found);
 }
 
-static uint64_t resolve_in_dep(TlImage *im, int ordinal, const char *sym, int *found) {
-    return resolve_in_dep_checked(im, ordinal, sym, found, NULL);
-}
-
 static void tl_stub_binder(void) { abort(); } /* old binaries name it; every lazy pointer is bound up front here */
 
 /* While binding: whether the import being bound is reached through the image's call stubs (1, a function), never
@@ -2996,6 +2991,11 @@ static int prepare_init_order(TlImage *im, TlVisitSet *order) {
     return 0;
 }
 
+static void init_mutex_unlock_cleanup(void *arg) {
+    (void)arg;
+    pthread_mutex_unlock(&g_init_lock);
+}
+
 static void init_finish_cleanup(void *arg) {
     TlImage *im = (TlImage *)arg;
     pthread_mutex_lock(&g_init_lock);
@@ -3008,23 +3008,24 @@ static void init_finish_cleanup(void *arg) {
 
 static void run_one_initializer(TlImage *im) {
     if (!im) return;
+    int should_run = 0;
     pthread_mutex_lock(&g_init_lock);
+    pthread_cleanup_push(init_mutex_unlock_cleanup, NULL);
     while (im->init_state == 1) {
         if (pthread_equal(im->init_thread, pthread_self())) {
             /* Recursive dlopen/initializer on the same thread: proceed without self-deadlock. */
-            pthread_mutex_unlock(&g_init_lock);
-            return;
+            break;
         }
         pthread_cond_wait(&g_init_cond, &g_init_lock);
     }
-    if (im->init_state == 2) {
-        pthread_mutex_unlock(&g_init_lock);
-        return;
+    if (im->init_state == 0) {
+        im->dirty = 1;
+        im->init_state = 1;
+        im->init_thread = pthread_self();
+        should_run = 1;
     }
-    im->dirty = 1;
-    im->init_state = 1;
-    im->init_thread = pthread_self();
-    pthread_mutex_unlock(&g_init_lock);
+    pthread_cleanup_pop(1);
+    if (!should_run) return;
 
     pthread_cleanup_push(init_finish_cleanup, im);
     if (has_objc(im)) {
@@ -3638,7 +3639,7 @@ static void reset_image_rec(TlImage *im, TlVisitSet *vs) {
 
 static int image_needs_reset_rec(TlImage *im, TlVisitSet *vs) {
     if (!visit_mark(vs, im)) return 0;
-    int dirty = (im->dirty || im->init_state != 0 || im->run_count > 0) ? 1 : 0;
+    int dirty = (im->dirty || im->init_state != 0) ? 1 : 0;
     for (int i = 0; !dirty && i < im->ndeps; i++) {
         if (im->deps[i].tl && image_needs_reset_rec(im->deps[i].tl, vs)) dirty = 1;
     }
@@ -3665,7 +3666,6 @@ static int image_missing_rec(TlImage *im, TlVisitSet *vs) {
 }
 
 int tl_image_runs(const TlImage *im) { return im ? im->run_count : 0; }
-int tl_image_has_snapshot(const TlImage *im) { return im ? im->has_clean_snap : 0; }
 
 int tl_image_missing_count(TlImage *im) {
     if (!im) return 0;
@@ -6055,6 +6055,8 @@ void *tl_runtime_lookup(const char *sym) {
         {"__dyld_get_image_header", (void *)rt_dyld_get_image_header},
         {"__dyld_get_image_name", (void *)rt_dyld_get_image_name},
         {"__dyld_get_image_vmaddr_slide", (void *)rt_dyld_get_image_vmaddr_slide},
+    };
+    static const struct { const char *name; void *fn; } dyld_callbacks[] = {
         {"__dyld_register_func_for_add_image", (void *)rt_dyld_register_func_for_add_image},
         {"__dyld_register_func_for_remove_image", (void *)rt_dyld_register_func_for_remove_image},
     };
@@ -6078,6 +6080,11 @@ void *tl_runtime_lookup(const char *sym) {
     };
     for (size_t i = 0; i < sizeof table / sizeof *table; i++)
         if (!strcmp(sym, table[i].name)) return table[i].fn;
+    /* Do not register irreversible process-wide dyld callbacks in multi-run CI snapshot mode. */
+    if (!g_host || !g_host->require_snapshot) {
+        for (size_t i = 0; i < sizeof dyld_callbacks / sizeof *dyld_callbacks; i++)
+            if (!strcmp(sym, dyld_callbacks[i].name)) return dyld_callbacks[i].fn;
+    }
     if (g_host && (g_host->processes_as_threads || g_host->ios_kernel_rules)) {
         static const char *const sandbox[] = {"_sandbox_init", "_sandbox_init_with_parameters", "_sandbox_init_with_extensions",
                                               "_sandbox_apply", "_sandbox_apply_container"};

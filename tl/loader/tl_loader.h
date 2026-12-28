@@ -105,7 +105,6 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
                    int *loader_err, char *err, size_t errlen);
 /* Number of times tl_run_main() has started this image, dirty/reset state, and per-image missing-symbol count. */
 int tl_image_runs(const TlImage *image);
-int tl_image_has_snapshot(const TlImage *image);
 int tl_image_needs_reset(TlImage *image);
 int tl_reset_all_ns0_dirty(void);
 /* Call only after all guest threads have terminated: clears active execution pins and frees deferred retired images. */
