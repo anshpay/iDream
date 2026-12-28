@@ -34,6 +34,7 @@ final class CIWorker: ObservableObject {
     private static let maxOutboundJobBytes = 15 * 1024 * 1024
     private static let maxSerializedResponseBytes = 10 * 1024 * 1024
     private static let maxOutputBytes = 4 * 1024 * 1024
+    private static let maxNormalConnections = 60
     private static let maxActiveConnections = 64
     private static let maxQueuedJobs = 48
     private static let maxArgsCount = 4096
@@ -501,8 +502,7 @@ final class CIWorker: ObservableObject {
 
     private func handle(_ conn: NWConnection, generation: UInt64) {
         if generation != self.runGeneration || self.activeConnections.count >= Self.maxActiveConnections {
-            conn.start(queue: queue)
-            sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "Too many concurrent connections"], on: conn)
+            conn.cancel()
             return
         }
         let connID = ObjectIdentifier(conn)
@@ -522,6 +522,10 @@ final class CIWorker: ObservableObject {
             }
         }
         conn.start(queue: queue)
+        if self.activeConnections.count > Self.maxNormalConnections {
+            sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "Too many concurrent connections"], on: conn, connID: connID)
+            return
+        }
         var buffer = Data()
         var bufferedAccounted = 0
         var sentContinue = false
@@ -538,8 +542,7 @@ final class CIWorker: ObservableObject {
             guard let self, !finished else { return }
             finished = true
             releaseBufferAccounting()
-            self.activeConnections.removeValue(forKey: connID)
-            self.sendJSON(408, ["ok": false, "pre_dispatch": true, "error": "Request read timeout"], on: conn)
+            self.sendJSON(408, ["ok": false, "pre_dispatch": true, "error": "Request read timeout"], on: conn, connID: connID)
         }
         queue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
 
@@ -548,10 +551,9 @@ final class CIWorker: ObservableObject {
             finished = true
             timeoutWork.cancel()
             releaseBufferAccounting()
-            self.activeConnections.removeValue(forKey: connID)
             var obj: [String: Any] = ["ok": false, "pre_dispatch": true, "error": msg]
             if retryable { obj["retryable"] = true }
-            self.sendJSON(status, obj, on: conn)
+            self.sendJSON(status, obj, on: conn, connID: connID)
         }
 
         func receiveMore() {
@@ -815,6 +817,82 @@ final class CIWorker: ObservableObject {
         path == root || path.hasPrefix(root + "/")
     }
 
+    private static func argPathCandidates(_ arg: String) -> [String] {
+        var out: [String] = [arg]
+        if let eqIdx = arg.firstIndex(of: "=") {
+            let rhs = String(arg[arg.index(after: eqIdx)...])
+            if !rhs.isEmpty { out.append(rhs) }
+        }
+        if arg.hasPrefix("-"), arg.count > 2 {
+            if let docRange = arg.range(of: "/Documents") {
+                let sub = String(arg[docRange.lowerBound...])
+                if sub != arg { out.append(sub) }
+            }
+            if let upRange = arg.range(of: "../") {
+                let sub = String(arg[upRange.lowerBound...])
+                if sub != arg { out.append(sub) }
+            }
+        }
+        return out
+    }
+
+    private func inspectArgCandidate(
+        _ cand: String,
+        cwdPath: String,
+        ciRoot: String,
+        immutableRoot: String,
+        jobsRoot: String,
+        macAppsRoot: String,
+        supportCanonical: String,
+        usesSharedMutable: inout Bool
+    ) -> String? {
+        if cand.contains("\0") {
+            return "Argument contains NUL byte"
+        }
+        let inJobDir = isWithin(cwdPath, root: jobsRoot) && cwdPath != jobsRoot
+        if cand == "/Documents" || cand.hasPrefix("/Documents/") {
+            guard let resolved = resolveContainedPath(cand, allowedRoots: [ciRoot, macAppsRoot]) else {
+                return "Argument path escapes Documents/CI or Documents/Mac Apps"
+            }
+            if inJobDir && isWithin(resolved, root: jobsRoot) && resolved != jobsRoot && !isWithin(resolved, root: cwdPath) {
+                return "Argument path escapes current job workspace into another job directory"
+            }
+            if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
+                usesSharedMutable = true
+            }
+            return nil
+        }
+        if cand.hasPrefix("/") {
+            guard let canonical = canonicalizePath(cand) else { return nil }
+            if isWithin(canonical, root: supportCanonical) {
+                return "Argument path escapes into protected CIWorker state"
+            }
+            if inJobDir && isWithin(canonical, root: jobsRoot) && canonical != jobsRoot && !isWithin(canonical, root: cwdPath) {
+                return "Argument path escapes current job workspace into another job directory"
+            }
+            if isSharedMutableCIPath(canonical, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
+                usesSharedMutable = true
+            }
+            return nil
+        }
+        if cand.split(separator: "/").contains("..") {
+            guard let resolved = canonicalizePath(cwdPath + "/" + cand) else {
+                return "Relative argument path cannot be canonicalized"
+            }
+            if isWithin(resolved, root: supportCanonical) ||
+                (!isWithin(resolved, root: ciRoot) && !isWithin(resolved, root: macAppsRoot)) {
+                return "Relative argument path escapes Documents/CI or Documents/Mac Apps"
+            }
+            if inJobDir && isWithin(resolved, root: jobsRoot) && resolved != jobsRoot && !isWithin(resolved, root: cwdPath) {
+                return "Relative argument path escapes current job workspace into another job directory"
+            }
+            if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
+                usesSharedMutable = true
+            }
+        }
+        return nil
+    }
+
     private func isSharedMutableCIPath(_ canonical: String, ciRoot: String, immutableRoot: String, jobsRoot: String) -> Bool {
         guard isWithin(canonical, root: ciRoot) else { return false }
         if isWithin(canonical, root: immutableRoot) || isWithin(canonical, root: jobsRoot) {
@@ -958,7 +1036,8 @@ final class CIWorker: ObservableObject {
             guard let ciRoot = canonicalizePath(ciRootURL.path),
                   let immutableRoot = canonicalizePath(ciRootURL.appendingPathComponent("immutable", isDirectory: true).path),
                   let jobsRoot = canonicalizePath(ciRootURL.appendingPathComponent("jobs", isDirectory: true).path),
-                  let macAppsRoot = canonicalizePath(docsURL.appendingPathComponent("Mac Apps").path) else {
+                  let macAppsRoot = canonicalizePath(docsURL.appendingPathComponent("Mac Apps").path),
+                  let supportCanonical = canonicalizePath(supportRootURL.path) else {
                 sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to resolve sandbox roots"], on: conn, connID: connID)
                 return
             }
@@ -991,13 +1070,41 @@ final class CIWorker: ObservableObject {
             }
             var extraArgs: [String] = []
             extraArgs.reserveCapacity(rawArgs.count)
+            var argUsesSharedMutable = false
             for arg in rawArgs {
+                for cand in Self.argPathCandidates(arg) {
+                    if let errMsg = inspectArgCandidate(
+                        cand,
+                        cwdPath: cwdPath,
+                        ciRoot: ciRoot,
+                        immutableRoot: immutableRoot,
+                        jobsRoot: jobsRoot,
+                        macAppsRoot: macAppsRoot,
+                        supportCanonical: supportCanonical,
+                        usesSharedMutable: &argUsesSharedMutable
+                    ) {
+                        sendJSON(403, ["ok": false, "pre_dispatch": true, "error": errMsg], on: conn, connID: connID)
+                        return
+                    }
+                }
                 if arg == "/Documents" || arg.hasPrefix("/Documents/") {
                     guard let resolved = resolveContainedPath(arg, allowedRoots: [ciRoot, macAppsRoot]) else {
                         sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
                         return
                     }
                     extraArgs.append(resolved)
+                } else if let eqIdx = arg.firstIndex(of: "=") {
+                    let prefix = String(arg[...eqIdx])
+                    let rhs = String(arg[arg.index(after: eqIdx)...])
+                    if rhs == "/Documents" || rhs.hasPrefix("/Documents/") {
+                        guard let resolved = resolveContainedPath(rhs, allowedRoots: [ciRoot, macAppsRoot]) else {
+                            sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
+                            return
+                        }
+                        extraArgs.append(prefix + resolved)
+                    } else {
+                        extraArgs.append(arg)
+                    }
                 } else {
                     extraArgs.append(arg)
                 }
@@ -1049,14 +1156,24 @@ final class CIWorker: ObservableObject {
             let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true || (explicitCwd == nil || explicitCwd?.isEmpty == true)
             let canCleanupCwd = wantCleanupCwd && isWithin(cwdPath, root: jobsRoot) && cwdPath != jobsRoot
 
-            var usesSharedMutable = isSharedMutableCIPath(binPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot)
+            var usesSharedMutable = argUsesSharedMutable
+                || isSharedMutableCIPath(binPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot)
                 || isSharedMutableCIPath(cwdPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot)
                 || (!resolvedStdinPath.isEmpty && isSharedMutableCIPath(resolvedStdinPath, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot))
-            if !usesSharedMutable {
-                for arg in extraArgs {
-                    if isSharedMutableCIPath(arg, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
-                        usesSharedMutable = true
-                        break
+            for (_, ev) in envMap {
+                for cand in Self.argPathCandidates(ev) {
+                    if let errMsg = inspectArgCandidate(
+                        cand,
+                        cwdPath: cwdPath,
+                        ciRoot: ciRoot,
+                        immutableRoot: immutableRoot,
+                        jobsRoot: jobsRoot,
+                        macAppsRoot: macAppsRoot,
+                        supportCanonical: supportCanonical,
+                        usesSharedMutable: &usesSharedMutable
+                    ) {
+                        sendJSON(403, ["ok": false, "pre_dispatch": true, "error": errMsg], on: conn, connID: connID)
+                        return
                     }
                 }
             }

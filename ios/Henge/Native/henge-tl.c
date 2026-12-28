@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -878,7 +879,7 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         return (void *)guest_pthread_atfork;
     if (!strcmp(symbol, "_sigaction"))
         return (void *)guest_sigaction;
-    if (!strcmp(symbol, "_signal"))
+    if (!strcmp(symbol, "_signal") || !strcmp(symbol, "_bsd_signal"))
         return (void *)guest_signal;
     if (!strcmp(symbol, "_atexit"))
         return (void *)guest_atexit;
@@ -895,54 +896,77 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
     return NULL;
 }
 
-/* Refuse host async-dispatch, raw Mach thread, and XPC callback submission APIs that bypass pthread quiescence.
-   Synchronous primitives used by Rust/C (dispatch_semaphore_*, dispatch_time, dispatch_once*) remain allowed. */
+/* Class-level fencing of host async, callback-registration, exception-port, and global-hook APIs
+   that can outlive guest pthread quiescence or mutate host process state across CI jobs.
+   - Blocks 100% of _xpc_* regardless of install_name.
+   - Allowlists only 9 synchronous zero-callback _dispatch_* primitives (used by Rust/C stdlib); blocks all others.
+   - Prefix-blocks dyld/notify/workqueue/workgroup/raw-Mach-thread/AIO/CF-event/IOKit/ObjC/malloc/C++ hook classes. */
 static int ci_host_lacks(const char *install_name, const char *symbol) {
-    if (!symbol) return 0;
-    if (install_name && install_name[0] != '\0' &&
-        !strstr(install_name, "libSystem") &&
-        strncmp(install_name, "/usr/lib/system/", 16) != 0 &&
-        !strstr(install_name, "libdispatch") &&
-        !strstr(install_name, "libxpc") &&
-        !strstr(install_name, "libc++")) {
-        return 0;
+    (void)install_name;
+    if (!symbol || !symbol[0]) return 0;
+    if (!strncmp(symbol, "_xpc_", 5)) return 1;
+    if (!strncmp(symbol, "_dispatch_", 10)) {
+        static const char *const allowed_dispatch[] = {
+            "_dispatch_semaphore_create",
+            "_dispatch_semaphore_signal",
+            "_dispatch_semaphore_wait",
+            "_dispatch_time",
+            "_dispatch_walltime",
+            "_dispatch_once",
+            "_dispatch_once_f",
+            "_dispatch_release",
+            "_dispatch_retain",
+        };
+        for (size_t i = 0; i < sizeof allowed_dispatch / sizeof *allowed_dispatch; i++) {
+            if (!strcmp(symbol, allowed_dispatch[i])) return 0;
+        }
+        return 1;
     }
-    static const char *const blocked[] = {
-        "_dispatch_async", "_dispatch_async_f",
-        "_dispatch_async_and_wait", "_dispatch_async_and_wait_f",
-        "_dispatch_sync", "_dispatch_sync_f",
-        "_dispatch_after", "_dispatch_after_f",
-        "_dispatch_barrier_async", "_dispatch_barrier_async_f",
-        "_dispatch_barrier_async_and_wait", "_dispatch_barrier_async_and_wait_f",
-        "_dispatch_barrier_sync", "_dispatch_barrier_sync_f",
-        "_dispatch_group_async", "_dispatch_group_async_f",
-        "_dispatch_group_notify", "_dispatch_group_notify_f",
-        "_dispatch_apply", "_dispatch_apply_f",
-        "_dispatch_source_create",
-        "_dispatch_source_set_event_handler", "_dispatch_source_set_event_handler_f",
-        "_dispatch_source_set_cancel_handler", "_dispatch_source_set_cancel_handler_f",
-        "_dispatch_source_set_registration_handler", "_dispatch_source_set_registration_handler_f",
-        "_dispatch_read", "_dispatch_write",
-        "_dispatch_io_create", "_dispatch_io_create_with_path", "_dispatch_io_create_with_io",
-        "_dispatch_io_read", "_dispatch_io_write", "_dispatch_io_barrier", "_dispatch_io_close",
-        "_dispatch_main",
-        "_dispatch_set_finalizer_f", "_dispatch_queue_set_specific",
-        "_dispatch_block_create", "_dispatch_block_create_with_qos_class", "_dispatch_block_notify",
-        "_dispatch_queue_create", "_dispatch_queue_create_with_target",
-        "_dispatch_workloop_create", "_dispatch_workloop_create_inactive",
-        "_dispatch_data_create",
-        "_thread_create", "_thread_create_running",
-        "_pthread_workqueue_additem_np",
-        "_xpc_connection_set_event_handler", "_xpc_connection_send_message_with_reply",
-        "_xpc_activity_register",
-        "__dyld_register_func_for_add_image", "__dyld_register_func_for_remove_image",
-        "__dyld_register_for_image_loads", "__dyld_register_for_bulk_image_loads",
-        "_notify_register_dispatch", "_pthread_introspection_hook_install",
-        "_objc_addLoadImageFunc", "_objc_addLoadImageFunc2",
-        "__ZSt13set_terminatePFvvE", "__ZSt14set_unexpectedPFvvE", "__ZSt15set_new_handlerPFvvE",
+    static const char *const blocked_prefixes[] = {
+        "__dyld_register_",
+        "__dyld_objc_notify_register",
+        "_notify_register_",
+        "_pthread_workqueue_",
+        "_pthread_introspection_",
+        "_os_workgroup_",
+        "_thread_create",
+        "_aio_",
+        "_CFRunLoop",
+        "_CFMessagePort",
+        "_CFMachPort",
+        "_CFSocket",
+        "_CFFileDescriptor",
+        "_CFNotificationCenter",
+        "_IONotificationPort",
+        "_objc_addLoadImageFunc",
     };
-    for (size_t i = 0; i < sizeof blocked / sizeof *blocked; i++) {
-        if (!strcmp(symbol, blocked[i])) return 1;
+    for (size_t i = 0; i < sizeof blocked_prefixes / sizeof *blocked_prefixes; i++) {
+        if (!strncmp(symbol, blocked_prefixes[i], strlen(blocked_prefixes[i]))) return 1;
+    }
+    static const char *const blocked_exact[] = {
+        "_lio_listio",
+        "_task_set_exception_ports",
+        "_task_swap_exception_ports",
+        "_thread_set_exception_ports",
+        "_thread_swap_exception_ports",
+        "_CFBundleGetFunctionPointerForName",
+        "_CFBundleGetDataPointerForName",
+        "_objc_setUncaughtExceptionHandler",
+        "_objc_setForwardHandler",
+        "_objc_setEnumerationMutationHandler",
+        "_sigvec",
+        "_sigset",
+        "_malloc_logger",
+        "__malloc_logger",
+        "_malloc_zone_register",
+        "_malloc_zone_unregister",
+        "_syscall_logger",
+        "__ZSt13set_terminatePFvvE",
+        "__ZSt14set_unexpectedPFvvE",
+        "__ZSt15set_new_handlerPFvvE",
+    };
+    for (size_t i = 0; i < sizeof blocked_exact / sizeof *blocked_exact; i++) {
+        if (!strcmp(symbol, blocked_exact[i])) return 1;
     }
     return 0;
 }
@@ -1677,6 +1701,12 @@ int henge_tl_run_ci(const char *path,
 
     atomic_store(&g_ci_env_active, 0);
     atomic_store(&g_ci_job_active, 0);
+    /* Disarm any process-wide interval timers (alarm/setitimer) before restoring signal dispositions. */
+    struct itimerval zero_it;
+    memset(&zero_it, 0, sizeof zero_it);
+    (void)setitimer(ITIMER_REAL, &zero_it, NULL);
+    (void)setitimer(ITIMER_VIRTUAL, &zero_it, NULL);
+    (void)setitimer(ITIMER_PROF, &zero_it, NULL);
     /* Confirmed quiescence: main guest thread joined and all spawned guest Mach thread ports are dead.
        Safe to reclaim guest pthread keys, clear per-job atexit lists, and free deferred retired images. */
     ci_reclaim_guest_pthread_keys();

@@ -68,6 +68,7 @@ struct TlImage {
     const struct dyld_info_command *dyldinfo;
     uint64_t entryoff;
     int has_main;
+    int linked;
     int init_state; /* 0 = uninitialized, 1 = initializing, 2 = initialized, 3 = interrupted/failed */
     pthread_t init_thread;
     pthread_key_t tlv_key;
@@ -3263,6 +3264,8 @@ static int image_file_matches(const TlImage *im) {
 }
 
 static int image_entry_fresh(const TlImage *im, const TlImage *expected_main, uint64_t expected_run_gen) {
+    if (!im || !im->linked) return 0;
+    if (g_host && g_host->require_snapshot && !im->has_clean_snap) return 0;
     if (!image_file_matches(im)) return 0;
     uint64_t expected_main_id = expected_main ? expected_main->image_id : 0;
     if (im->ns == 0 && im->has_main_bind && im->bound_main_id != expected_main_id) return 0;
@@ -3320,7 +3323,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
             int fresh = image_tree_fresh_rec(im, expected_main, g_ci_run_gen, &vs);
             visit_free(&vs);
             if (fresh) {
-                if (im->fmh && im->fmh->filetype == MH_EXECUTE) {
+                if (im->fmh && im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
                     pthread_rwlock_wrlock(&g_reg_lock);
                     if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
                     if (im->ns == 0) g_main = im;
@@ -3402,7 +3405,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     }
     /* Publish into registry tables under g_reg_lock wrlock only after map/parse succeed. */
     pthread_rwlock_wrlock(&g_reg_lock);
-    if (im->fmh->filetype == MH_EXECUTE) {
+    if (im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
         if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
         if (im->ns == 0) g_main = im;
     }
@@ -3449,13 +3452,34 @@ static void rollback_batch(TlImage **batch, int n) {
     detach_and_release_batch(batch, n);
 }
 
-static void load_lock_cleanup(void *arg) {
-    (void)arg;
-    g_in_load_and_link = 0;
-    pthread_mutex_unlock(&g_lock);
+static void rollback_pending_locked(void) {
+    int n = g_npending;
+    if (n <= 0) return;
+    TlImage *batch[512];
+    if (n > (int)(sizeof batch / sizeof *batch)) n = (int)(sizeof batch / sizeof *batch);
+    memcpy(batch, g_pending, (size_t)n * sizeof *batch);
+    g_npending = 0;
+    rollback_batch(batch, n);
 }
 
-/* Body of load_and_link(), called strictly with g_lock held and g_in_load_and_link == 1. */
+typedef struct TlLoadTx {
+    int committed;
+    int old_cancel;
+    TlVisitSet *init_order;
+} TlLoadTx;
+
+static void load_tx_cleanup(void *arg) {
+    TlLoadTx *tx = (TlLoadTx *)arg;
+    if (!tx->committed) {
+        rollback_pending_locked();
+        if (tx->init_order) visit_free(tx->init_order);
+    }
+    g_in_load_and_link = 0;
+    pthread_mutex_unlock(&g_lock);
+    pthread_setcancelstate(tx->old_cancel, NULL);
+}
+
+/* Body of load_and_link(), called strictly with g_lock held, cancellation disabled, and g_in_load_and_link == 1. */
 static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
                                      TlVisitSet *init_order, int *run_init_out,
                                      char *err, size_t errlen) {
@@ -3479,14 +3503,14 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     TlImage *exe = load_one(real, err, errlen);
     int n = g_npending;
     TlImage *batch[512];
-    memcpy(batch, g_pending, (size_t)n * sizeof *batch);
+    if (n > 0) memcpy(batch, g_pending, (size_t)n * sizeof *batch);
     if (!exe) {
-        rollback_batch(batch, n);
+        rollback_pending_locked();
         return NULL;
     }
     for (int i = 0; i < n; i++) {
         if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
-            rollback_batch(batch, n);
+            rollback_pending_locked();
             return NULL;
         }
     }
@@ -3506,13 +3530,13 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     if (g_host->require_snapshot) {
         if (nobjc) {
             set_err(err, errlen, "%s: Objective-C image cannot be safely snapshotted/reset for multi-run CI", paths[0]);
-            rollback_batch(batch, n);
+            rollback_pending_locked();
             return NULL;
         }
         for (int i = 0; i < n; i++) {
             if (has_swift(batch[i])) {
                 set_err(err, errlen, "%s: Swift metadata image cannot be safely snapshotted/reset for multi-run CI", batch[i]->path);
-                rollback_batch(batch, n);
+                rollback_pending_locked();
                 return NULL;
             }
         }
@@ -3558,7 +3582,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         for (int i = 0; i < n; i++) {
             if (!batch[i]->has_clean_snap) {
                 set_err(err, errlen, "%s: writable segments exceed snapshot budget or failed allocation; rejected before init", batch[i]->path);
-                rollback_batch(batch, n);
+                rollback_pending_locked();
                 return NULL;
             }
         }
@@ -3566,7 +3590,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     int defer = allow_defer && g_host->defer_init;
     if (!defer && prepare_init_order(exe, init_order) != 0) {
         set_err(err, errlen, "%s: out of memory preparing initializer order", exe->path);
-        rollback_batch(batch, n);
+        rollback_pending_locked();
         return NULL;
     }
     if (!allow_defer && ns == 0) {
@@ -3579,7 +3603,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
             set_err(err, errlen, "active dynamic library registry capacity exceeded (%d/%zu)",
                     g_nactive_dlopen + need, sizeof g_active_dlopen / sizeof *g_active_dlopen);
             visit_free(init_order);
-            rollback_batch(batch, n);
+            rollback_pending_locked();
             return NULL;
         }
     }
@@ -3588,18 +3612,19 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         objc_map = dlsym(RTLD_DEFAULT, "_objc_map_images");
         if (!objc_map) {
             visit_free(init_order);
-            rollback_batch(batch, n);
+            rollback_pending_locked();
             set_err(err, errlen, "this host's Objective-C runtime cannot take images (needs iOS 16 or macOS 13)");
             return NULL;
         }
     }
-    /* Past all fallible checks: safe to commit irreversible host runtime registrations and active pins. */
+    /* Past all fallible checks: safe to commit irreversible host runtime registrations, linked flags, and active pins. */
     for (int i = 0; i < n; i++) register_swift(batch[i]);
     for (int i = 0; i < n; i++)
         if (batch[i]->ns) keep_own_categories(batch[i]);
     if (nobjc && objc_map) objc_map((unsigned)nobjc, paths, mhs);
+    pthread_rwlock_wrlock(&g_reg_lock);
+    for (int i = 0; i < n; i++) batch[i]->linked = 1;
     if (!allow_defer && ns == 0) {
-        pthread_rwlock_wrlock(&g_reg_lock);
         if (exe) {
             exe->dlopened = 1;
             (void)record_active_dlopen_locked(exe);
@@ -3608,8 +3633,9 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
             batch[i]->dlopened = 1;
             (void)record_active_dlopen_locked(batch[i]);
         }
-        pthread_rwlock_unlock(&g_reg_lock);
     }
+    pthread_rwlock_unlock(&g_reg_lock);
+    g_npending = 0;
     *run_init_out = !defer;
     return exe;
 }
@@ -3625,12 +3651,13 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     visit_init(&init_order);
     int run_init = 0;
     TlImage *exe = NULL;
+    TlLoadTx tx = {.committed = 0, .old_cancel = PTHREAD_CANCEL_ENABLE, .init_order = &init_order};
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &tx.old_cancel);
     pthread_mutex_lock(&g_lock);
     g_in_load_and_link = 1;
-    pthread_cleanup_push(load_lock_cleanup, NULL);
-    pthread_cleanup_push(visit_free_cleanup, &init_order);
+    pthread_cleanup_push(load_tx_cleanup, &tx);
     exe = load_and_link_locked(path, ns, allow_defer, &init_order, &run_init, err, errlen);
-    pthread_cleanup_pop(0);
+    if (exe) tx.committed = 1;
     pthread_cleanup_pop(1);
     if (exe && run_init) {
         if (run_initializers_prepared(&init_order) != 0) {
@@ -3951,7 +3978,7 @@ static TlImage *as_image(void *handle) {
     int n = g_norder;
     TlImage *found = NULL;
     for (int i = 0; i < n; i++) {
-        if ((void *)g_order[i] == handle) { found = g_order[i]; break; }
+        if ((void *)g_order[i] == handle && g_order[i]->linked) { found = g_order[i]; break; }
     }
     pthread_rwlock_unlock(&g_reg_lock);
     return found;
@@ -4066,6 +4093,10 @@ static uint64_t image_lookup_deep_checked(TlImage *im, const char *sym, int *fou
 }
 
 static void *rt_dlsym(void *handle, const char *name) {
+    if (!name) {
+        rt_set_dlerror("null symbol name");
+        return NULL;
+    }
     char sym[1024];
     snprintf(sym, sizeof sym, "_%s", name);
     if (name && (strstr(name, "GameServices") || strstr(name, "Steam") || strstr(name, "steam") ||
@@ -5779,8 +5810,10 @@ static CFBundleRef rt_CFBundleGetMainBundle(void) {
 static void *cf_override(const char *sym) {
     if (!strcmp(sym, "_CFBundleGetMainBundle")) return (void *)rt_CFBundleGetMainBundle;
     if (!strcmp(sym, "_CFBundleGetBundleWithIdentifier")) return (void *)rt_CFBundleGetBundleWithIdentifier;
-    if (!strcmp(sym, "_CFBundleGetFunctionPointerForName")) return (void *)rt_CFBundleGetFunctionPointerForName;
-    if (!strcmp(sym, "_CFBundleGetDataPointerForName")) return (void *)rt_CFBundleGetDataPointerForName;
+    if (!g_host || !g_host->require_snapshot) {
+        if (!strcmp(sym, "_CFBundleGetFunctionPointerForName")) return (void *)rt_CFBundleGetFunctionPointerForName;
+        if (!strcmp(sym, "_CFBundleGetDataPointerForName")) return (void *)rt_CFBundleGetDataPointerForName;
+    }
     return NULL;
 }
 
