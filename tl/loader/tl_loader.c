@@ -3226,6 +3226,7 @@ static void rollback_batch(TlImage **batch, int n) {
 /* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
 static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
     pthread_mutex_lock(&g_lock);
+    g_reexport_depth = 0;
     g_npending = 0;
     g_loading_ns = ns;
     g_loading_is_dlopen = !allow_defer;

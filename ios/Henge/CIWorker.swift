@@ -23,10 +23,10 @@ final class CIWorker: ObservableObject {
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxRequestBytes = 8 * 1024 * 1024
-    private static let maxTotalBufferedBytes = 16 * 1024 * 1024
+    private static let maxTotalBufferedBytes = 32 * 1024 * 1024
     private static let maxOutputBytes = 4 * 1024 * 1024
-    private static let maxActiveConnections = 16
-    private static let maxQueuedJobs = 8
+    private static let maxActiveConnections = 64
+    private static let maxQueuedJobs = 48
     private static let arenaLowThresholdBytes = 32 * 1024 * 1024
     private static let readTimeoutSec: TimeInterval = 15.0
     private static let defaultExecTimeoutSec: Int32 = 300
@@ -41,6 +41,7 @@ final class CIWorker: ObservableObject {
     private var queuedJobs: Int = 0
     private var activeJobs: Int = 0
     private var mutableEpoch: UInt64 = 1
+    private let bootID: String = UUID().uuidString
     private var authToken: String = ""
     private var cacheEpoch: String = ""
 
@@ -119,12 +120,23 @@ final class CIWorker: ObservableObject {
         // Clean legacy token and opt-in marker out of Documents/CI if present from earlier builds.
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".token"))
         try? fm.removeItem(at: ciRootURL.appendingPathComponent(".enabled"))
+        // Remove all leftover per-job isolated workspaces from prior app launches.
+        let jobsDir = ciRootURL.appendingPathComponent("jobs", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
+            for url in items {
+                try? fm.removeItem(at: url)
+            }
+        }
         for workDir in [
             ciRootURL.appendingPathComponent("work", isDirectory: true),
             ciRootURL.appendingPathComponent("immutable/work", isDirectory: true)
         ] {
             if let items = try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
                 for url in items {
+                    if url.lastPathComponent.hasPrefix(".tmp-") {
+                        try? fm.removeItem(at: url)
+                        continue
+                    }
                     if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                        mtime < cutoff {
                         if (try? fm.removeItem(at: url)) != nil { prunedCI = true }
@@ -136,15 +148,20 @@ final class CIWorker: ObservableObject {
             ciRootURL.appendingPathComponent("bin", isDirectory: true),
             ciRootURL.appendingPathComponent("immutable/bin", isDirectory: true)
         ] {
-            if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]),
-               items.count > 24 {
-                let sorted = items.sorted {
-                    let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                    let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                    return a > b
+            if let items = try? fm.contentsOfDirectory(at: binDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for url in items where url.lastPathComponent.hasPrefix(".tmp-") {
+                    try? fm.removeItem(at: url)
                 }
-                for old in sorted.dropFirst(24) {
-                    if (try? fm.removeItem(at: old)) != nil { prunedCI = true }
+                let liveItems = items.filter { !$0.lastPathComponent.hasPrefix(".tmp-") }
+                if liveItems.count > 24 {
+                    let sorted = liveItems.sorted {
+                        let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                        let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                        return a > b
+                    }
+                    for old in sorted.dropFirst(24) {
+                        if (try? fm.removeItem(at: old)) != nil { prunedCI = true }
+                    }
                 }
             }
         }
@@ -604,6 +621,7 @@ final class CIWorker: ObservableObject {
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "queued_jobs": queuedJobs,
                 "mutable_epoch": mutableEpoch,
+                "boot_id": bootID,
                 "active_connections": activeConnections.count
             ]
             if isAuthorized(req.headers) {
@@ -734,6 +752,9 @@ final class CIWorker: ObservableObject {
 
             let reqTimeout = (json["timeout_sec"] as? Int).map { Int32(min(max($0, 1), Int(Self.maxExecTimeoutSec))) }
                 ?? Self.defaultExecTimeoutSec
+            let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true
+            let jobsCanonical = canonicalizePath(ciRootURL.appendingPathComponent("jobs", isDirectory: true).path)
+            let canCleanupCwd = wantCleanupCwd && jobsCanonical.map { isWithin(cwdPath, root: $0) && cwdPath != $0 } == true
 
             var reqMutableEpoch: UInt64? = nil
             if let rawEpoch = json["mutable_epoch"] {
@@ -781,6 +802,9 @@ final class CIWorker: ObservableObject {
                     return
                 }
                 defer {
+                    if canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                        try? FileManager.default.removeItem(atPath: cwdPath)
+                    }
                     self.queue.sync {
                         self.activeJobs = max(0, self.activeJobs - 1)
                     }
