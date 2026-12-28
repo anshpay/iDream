@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.28",
+          "buildVersion": "342",
+          "date": "2026-12-28T11:08:17Z",
+          "localizedDescription": "CIWorker v0.0.28 (build 342): virtualized signal delivery, blocked atexit_b, exclusive job workspace ownership & containment, in_registry cached dylib freshness, and non-blocking stdin open.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.28/iDream-v0.0.28-build342.ipa",
+          "size": 17330650,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.27",
           "buildVersion": "340",
           "date": "2026-12-28T10:36:55Z",
@@ -239,10 +248,10 @@
           "NSMicrophoneUsageDescription": "iDream needs Microphone access to pass live audio input into your virtual Mac."
         }
       },
-      "version": "0.0.27",
-      "versionDate": "2026-12-28T10:36:55Z",
-      "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.27/iDream-v0.0.27-build340.ipa",
-      "size": 17325807
+      "version": "0.0.28",
+      "versionDate": "2026-12-28T11:08:17Z",
+      "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.28/iDream-v0.0.28-build342.ipa",
+      "size": 17330650
     }
   ],
   "news": []
