@@ -12,6 +12,7 @@
 #include <mach-o/loader.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -479,6 +480,7 @@ static void (*guest_signal(int sig, void (*func)(int)))(int) {
     return oact.sa_handler;
 }
 
+static void guest_exit(int code);
 static void guest__exit(int code);
 
 static int ci_sig_default_ignores(int sig) {
@@ -571,6 +573,85 @@ static void guest_abort(void) {
     if (!atomic_load(&g_ci_job_active)) abort();
     (void)guest_raise(SIGABRT);
     guest__exit(128 + SIGABRT);
+}
+
+/* Intercept libc assertion, stack-protector, fortify, C++ terminate, and BSD err*() entry points
+   that otherwise invoke host abort()/exit() internally inside libSystem and kill iDream. */
+static void guest_assert_rtn(const char *func, const char *file, int line, const char *expr) {
+    fprintf(stderr, "Assertion failed: (%s), function %s, file %s, line %d.\n",
+            expr ? expr : "", func ? func : "", file ? file : "", line);
+    fflush(stderr);
+    guest_abort();
+}
+
+static void guest_assert_legacy(const char *expr, const char *file, int line) {
+    fprintf(stderr, "Assertion failed: (%s), file %s, line %d.\n",
+            expr ? expr : "", file ? file : "", line);
+    fflush(stderr);
+    guest_abort();
+}
+
+static void guest_eprintf(const char *fmt, const char *file, unsigned line, const char *expr) {
+    fprintf(stderr, fmt ? fmt : "%s:%u: failed assertion `%s'\n",
+            file ? file : "", line, expr ? expr : "");
+    fflush(stderr);
+    guest_abort();
+}
+
+static void guest_stack_chk_fail(void) {
+    fprintf(stderr, "Stack smashing detected in guest binary.\n");
+    fflush(stderr);
+    guest_abort();
+}
+
+static void guest_chk_fail_overflow(void) {
+    fprintf(stderr, "Buffer overflow detected in guest binary.\n");
+    fflush(stderr);
+    guest_abort();
+}
+
+static void guest_verrc(int eval, int code, const char *fmt, va_list ap) {
+    if (fmt) {
+        vfprintf(stderr, fmt, ap);
+        fprintf(stderr, ": %s\n", strerror(code));
+    } else {
+        fprintf(stderr, "%s\n", strerror(code));
+    }
+    fflush(stderr);
+    guest_exit(eval);
+}
+
+static void guest_verr(int eval, const char *fmt, va_list ap) {
+    guest_verrc(eval, errno, fmt, ap);
+}
+
+static void guest_verrx(int eval, const char *fmt, va_list ap) {
+    if (fmt) vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    guest_exit(eval);
+}
+
+static void guest_err(int eval, const char *fmt, ...) {
+    int saved_errno = errno;
+    va_list ap;
+    va_start(ap, fmt);
+    guest_verrc(eval, saved_errno, fmt, ap);
+    va_end(ap);
+}
+
+static void guest_errc(int eval, int code, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    guest_verrc(eval, code, fmt, ap);
+    va_end(ap);
+}
+
+static void guest_errx(int eval, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    guest_verrx(eval, fmt, ap);
+    va_end(ap);
 }
 
 static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
@@ -953,6 +1034,7 @@ static int guest_pthread_detach(pthread_t thread) {
 }
 
 static void *ci_shim_lookup(const char *install_name, const char *symbol) {
+    if (!strcmp(symbol, "__ZSt9terminatev")) return (void *)guest_abort;
     if (install_name && install_name[0] != '\0' &&
         !strstr(install_name, "libSystem") &&
         strncmp(install_name, "/usr/lib/system/", 16) != 0) return NULL;
@@ -989,6 +1071,28 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         return (void *)guest_killpg;
     if (!strcmp(symbol, "_abort"))
         return (void *)guest_abort;
+    if (!strcmp(symbol, "___assert_rtn"))
+        return (void *)guest_assert_rtn;
+    if (!strcmp(symbol, "__assert"))
+        return (void *)guest_assert_legacy;
+    if (!strcmp(symbol, "___eprintf"))
+        return (void *)guest_eprintf;
+    if (!strcmp(symbol, "___stack_chk_fail"))
+        return (void *)guest_stack_chk_fail;
+    if (!strcmp(symbol, "___chk_fail_overflow"))
+        return (void *)guest_chk_fail_overflow;
+    if (!strcmp(symbol, "_err"))
+        return (void *)guest_err;
+    if (!strcmp(symbol, "_errc"))
+        return (void *)guest_errc;
+    if (!strcmp(symbol, "_errx"))
+        return (void *)guest_errx;
+    if (!strcmp(symbol, "_verr"))
+        return (void *)guest_verr;
+    if (!strcmp(symbol, "_verrc"))
+        return (void *)guest_verrc;
+    if (!strcmp(symbol, "_verrx"))
+        return (void *)guest_verrx;
     if (!strcmp(symbol, "_atexit"))
         return (void *)guest_atexit;
     if (!strcmp(symbol, "___cxa_atexit"))
@@ -1061,6 +1165,12 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_sigvec",
         "_sigset",
         "_atexit_b",
+        "_abort_with_reason",
+        "_abort_with_payload",
+        "_terminate_with_reason",
+        "_terminate_with_payload",
+        "_err_set_exit",
+        "_err_set_exit_b",
         "_alarm",
         "_ualarm",
         "_setitimer",

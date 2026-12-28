@@ -460,8 +460,9 @@ final class CIWorker: ObservableObject {
     private func releaseOwnedWorkspaceLocked(_ job: QueuedJob) {
         guard let dir = job.ownedJobDir else { return }
         if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
+            let cleanupTarget = job.cwdPath
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                try? FileManager.default.removeItem(atPath: dir)
+                try? FileManager.default.removeItem(atPath: cleanupTarget)
                 self?.queue.async {
                     self?.activeJobWorkspaces.remove(dir)
                 }
@@ -905,7 +906,13 @@ final class CIWorker: ObservableObject {
             }
             return nil
         }
-        if cand.split(separator: "/").contains("..") {
+        let relComps = cand.split(separator: "/").filter { $0 != "." }
+        var existsOnDisk = false
+        if let firstComp = relComps.first {
+            var firstSt = stat()
+            existsOnDisk = (lstat(cwdPath + "/" + String(firstComp), &firstSt) == 0)
+        }
+        if relComps.contains("..") || existsOnDisk {
             guard let resolved = canonicalizePath(cwdPath + "/" + cand) else {
                 return "Relative argument path cannot be canonicalized"
             }
@@ -1483,7 +1490,7 @@ final class CIWorker: ObservableObject {
     private func executeRunningJob(_ job: QueuedJob, runArgs: [String], runEnv: [String: String], runStdinData: Data?) {
         defer {
             if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                try? FileManager.default.removeItem(atPath: job.ownedJobDir ?? job.cwdPath)
+                try? FileManager.default.removeItem(atPath: job.cwdPath)
             }
             self.queue.sync {
                 job.phase = .finished

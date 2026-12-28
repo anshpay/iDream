@@ -3421,15 +3421,17 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     }
     TlImage *stale = NULL;
     const TlImage *stale_expected_main = NULL;
+    const TlImage *cur_main = (g_pending_main && g_pending_main->ns == g_loading_ns) ? g_pending_main : g_main;
     for (TlImage *im = g_images; im; im = im->next) {
         if (!strcmp(im->path, path) && im->ns == g_loading_ns) {
-            const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : g_main;
+            const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : cur_main;
             TlVisitSet vs;
             visit_init(&vs);
             int fresh = image_tree_fresh_rec(im, expected_main, g_ci_run_gen, &vs);
             visit_free(&vs);
             if (fresh) {
                 if (im->fmh && im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
+                    if (!g_pending_main) g_pending_main = im;
                     pthread_rwlock_wrlock(&g_reg_lock);
                     if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
                     if (im->ns == 0) g_main = im;
@@ -3700,6 +3702,11 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     TlImage *batch[512];
     if (n > 0) memcpy(batch, g_pending, (size_t)n * sizeof *batch);
     if (!exe) {
+        rollback_pending_locked();
+        return NULL;
+    }
+    if (allow_defer && ns == 0 && !exe->has_main) {
+        set_err(err, errlen, "%s: executable has no main entry point", exe->path);
         rollback_pending_locked();
         return NULL;
     }
