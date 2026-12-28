@@ -1,4 +1,4 @@
-name: iPad Mac CI (A12Z Native)
+name: iPad Mac CI (A12Z Native — 10x Concurrent Open-Source Matrix)
 
 on:
   workflow_dispatch:
@@ -12,81 +12,176 @@ permissions:
   contents: read
 
 jobs:
-  macos-arm64-on-ipad:
+  open-source-matrix:
+    name: "A12Z Native · ${{ matrix.suite }}"
     runs-on: [self-hosted, ipad-a12z-bridge]
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        suite:
+          - 01-jq-json-suite
+          - 02-jq-5k-aggregation
+          - 03-ripgrep-idream-source
+          - 04-ripgrep-regex-json
+          - 05-fd-filesystem-walk
+          - 06-sd-code-transform
+          - 07-bat-syntax-highlight
+          - 08-hyperfine-cli
+          - 09-native-c-hello-env
+          - 10-multi-tool-pipeline
     steps:
       - name: Check out reviewed revision
         uses: actions/checkout@v4
 
-      - name: Verify repository metadata & workflow integrity
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m json.tool sidestore-source.json >/dev/null
-          test -f ios/Henge/CIWorker.swift
-          test -f ios/Henge/Native/henge-tl.c
-          test -f tl/loader/tl_loader.c
-          echo "Checked out revision: $(git rev-parse --short HEAD)"
-
-      - name: Check iPad CIWorker Health & JIT
-        shell: bash
-        run: |
-          export PATH="/opt/ipad-ci/bin:$PATH"
-          ipad-exec --health
-
-      - name: Run Native Apple Silicon Hello (C) on A12Z iPad
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="/opt/ipad-ci/bin:$PATH"
-          ipad-exec "/Documents/Mac Apps/Hello (C)"
-
-      - name: Run Native Apple Silicon jq (arm64 macOS) — Version, Expr, Stdin, Env & Exit Code
+      - name: Run ${{ matrix.suite }} natively on A12Z iPad
         shell: bash
         env:
           JQ_EXPR: ${{ inputs.jq_expr }}
+          SUITE: ${{ matrix.suite }}
         run: |
           set -euo pipefail
           export PATH="/opt/ipad-ci/bin:$PATH"
           BINS="/opt/ipad-ci/bins"
-          ipad-exec "$BINS/jq-macos-arm64" -- --version
-          EXPR_OUT=$(printf '{"a":20,"b":22}' | ipad-exec --stdin - "$BINS/jq-macos-arm64" -- -c "$JQ_EXPR")
-          echo "jq expr ($JQ_EXPR) output: $EXPR_OUT"
-          OUT=$(printf '{"runner":"ipad-a12z","vals":[10,20,30,40]}' | ipad-exec --stdin - -e "CI_RUN_ID=${GITHUB_RUN_ID}" "$BINS/jq-macos-arm64" -- -c '{runner, sum: (.vals|add), run_id: env.CI_RUN_ID}')
-          echo "jq transform output: $OUT"
-          echo "$OUT" | grep -q '"sum":100'
-          echo "$OUT" | grep -q "\"run_id\":\"${GITHUB_RUN_ID}\""
-          set +e
-          ipad-exec "$BINS/jq-macos-arm64" -- -e -n 'false'
-          RC=$?
-          set -e
-          echo "jq -e false returned exit code: $RC"
-          test "$RC" -eq 1
+          echo "Runner: ${RUNNER_NAME} | Revision: $(git rev-parse --short HEAD) | Suite: ${SUITE}"
 
-      - name: Run Native Apple Silicon ripgrep & fd (arm64 macOS) — Regex Search & Filesystem Walk
+          case "$SUITE" in
+            01-jq-json-suite)
+              ipad-exec "$BINS/jq-macos-arm64" -- --version
+              EXPR_OUT=$(printf '{"a":20,"b":22}' | ipad-exec --stdin - "$BINS/jq-macos-arm64" -- -c "$JQ_EXPR")
+              echo "jq expr ($JQ_EXPR) => $EXPR_OUT"
+              OUT=$(printf '{"runner":"ipad-a12z","vals":[10,20,30,40]}' | ipad-exec --stdin - -e "CI_RUN_ID=${GITHUB_RUN_ID}" "$BINS/jq-macos-arm64" -- -c '{runner, sum: (.vals|add), run_id: env.CI_RUN_ID}')
+              echo "$OUT" | grep -q '"sum":100'
+              echo "$OUT" | grep -q "\"run_id\":\"${GITHUB_RUN_ID}\""
+              set +e
+              ipad-exec "$BINS/jq-macos-arm64" -- -e -n 'false'
+              RC=$?
+              set -e
+              test "$RC" -eq 1
+              ;;
+
+            02-jq-5k-aggregation)
+              TMP_JSON=$(mktemp)
+              trap 'rm -f "$TMP_JSON"' EXIT
+              python3 -c 'import json; print(json.dumps([{"g": i % 10, "v": i} for i in range(5000)]))' > "$TMP_JSON"
+              RES=$(ipad-exec --push "$TMP_JSON:data.json" "$BINS/jq-macos-arm64" -- -c 'group_by(.g) | length' data.json)
+              echo "jq 5k group_by count => $RES"
+              test "$RES" = "10"
+              SUM=$(ipad-exec --push "$TMP_JSON:data.json" "$BINS/jq-macos-arm64" -- -c 'map(.v) | add' data.json)
+              echo "jq 5k sum => $SUM"
+              test "$SUM" = "12497500"
+              ;;
+
+            03-ripgrep-idream-source)
+              TMP_DIR=$(mktemp -d)
+              trap 'rm -rf "$TMP_DIR"' EXIT
+              cp ios/Henge/CIWorker.swift ios/Henge/Native/henge-tl.c "$TMP_DIR/"
+              ipad-exec "$BINS/rg-macos-arm64" -- --version
+              HITS=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/rg-macos-arm64" -- -c 'mutableEpoch|henge_tl_run_ci' .)
+              echo "$HITS"
+              echo "$HITS" | grep -q 'CIWorker.swift'
+              echo "$HITS" | grep -q 'henge-tl.c'
+              ;;
+
+            04-ripgrep-regex-json)
+              TMP_F=$(mktemp)
+              trap 'rm -f "$TMP_F"' EXIT
+              printf 'alpha=1\nbeta=2\nERROR_MARKER=a12z_ok\ngamma=3\n' > "$TMP_F"
+              MATCH=$(ipad-exec --push "$TMP_F:sample.log" "$BINS/rg-macos-arm64" -- 'ERROR_MARKER=[a-z0-9_]+' sample.log)
+              echo "$MATCH" | grep -q 'ERROR_MARKER=a12z_ok'
+              JSON_OUT=$(ipad-exec --push "$TMP_F:sample.log" "$BINS/rg-macos-arm64" -- --json 'beta=2' sample.log)
+              echo "$JSON_OUT" | grep -q '"type":"match"'
+              set +e
+              ipad-exec --push "$TMP_F:sample.log" "$BINS/rg-macos-arm64" -- 'NO_SUCH_PATTERN_XYZ' sample.log
+              RC=$?
+              set -e
+              test "$RC" -eq 1
+              ;;
+
+            05-fd-filesystem-walk)
+              TMP_DIR=$(mktemp -d)
+              trap 'rm -rf "$TMP_DIR"' EXIT
+              mkdir -p "$TMP_DIR/src/core" "$TMP_DIR/tests"
+              printf 'int main(){return 0;}\n' > "$TMP_DIR/src/core/main.c"
+              printf 'fn test(){}\n' > "$TMP_DIR/tests/unit.rs"
+              printf '# docs\n' > "$TMP_DIR/README.md"
+              ipad-exec "$BINS/fd-macos-arm64" -- --version
+              FOUND_C=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/fd-macos-arm64" -- -e c . .)
+              echo "fd -e c => $FOUND_C"
+              echo "$FOUND_C" | grep -q 'main.c'
+              FOUND_RS=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/fd-macos-arm64" -- -e rs . .)
+              echo "fd -e rs => $FOUND_RS"
+              echo "$FOUND_RS" | grep -q 'unit.rs'
+              ;;
+
+            06-sd-code-transform)
+              ipad-exec "$BINS/sd-macos-arm64" -- --version
+              OUT=$(printf 'target=x86_64-linux\nmode=debug\n' | ipad-exec --stdin - "$BINS/sd-macos-arm64" -- 'x86_64-linux' 'arm64-apple-darwin')
+              echo "$OUT"
+              echo "$OUT" | grep -q 'target=arm64-apple-darwin'
+              OUT2=$(printf 'v0.0.19 build 322\n' | ipad-exec --stdin - "$BINS/sd-macos-arm64" -- 'v([0-9.]+)' 'release-$1')
+              echo "$OUT2"
+              echo "$OUT2" | grep -q 'release-0.0.19 build 322'
+              ;;
+
+            07-bat-syntax-highlight)
+              ipad-exec "$BINS/bat-macos-arm64" -- --version
+              OUT=$(ipad-exec --push sidestore-source.json:source.json "$BINS/bat-macos-arm64" -- --plain --color never --language json --line-range 1:20 source.json)
+              echo "$OUT" | grep -q '"apps"'
+              OUT_C=$(ipad-exec --push ios/Henge/Native/henge-tl.h:henge-tl.h "$BINS/bat-macos-arm64" -- --style numbers --color never --language c --line-range 1:15 henge-tl.h)
+              echo "$OUT_C" | grep -q '1'
+              ;;
+
+            08-hyperfine-cli)
+              VER=$(ipad-exec "$BINS/hyperfine-macos-arm64" -- --version)
+              echo "hyperfine => $VER"
+              echo "$VER" | grep -q 'hyperfine 2\.'
+              HELP=$(ipad-exec "$BINS/hyperfine-macos-arm64" -- --help)
+              echo "$HELP" | grep -q 'benchmarking tool'
+              ;;
+
+            09-native-c-hello-env)
+              python3 -m json.tool sidestore-source.json >/dev/null
+              OUT=$(ipad-exec "/Documents/Mac Apps/Hello (C)")
+              echo "$OUT"
+              echo "$OUT" | grep -q 'PASS hello'
+              ENV_OUT=$(ipad-exec -e "A12Z_SUITE=09" -e "RUNNER_SLOT=${RUNNER_NAME}" "$BINS/jq-macos-arm64" -- -n -c '{suite: env.A12Z_SUITE, runner: env.RUNNER_SLOT}')
+              echo "$ENV_OUT"
+              echo "$ENV_OUT" | grep -q '"suite":"09"'
+              ;;
+
+            10-multi-tool-pipeline)
+              TMP_DIR=$(mktemp -d)
+              trap 'rm -rf "$TMP_DIR"' EXIT
+              cp sidestore-source.json "$TMP_DIR/source.json"
+              printf 'service=ipad-ci\nstatus=ready\n' > "$TMP_DIR/state.ini"
+              # 1. fd discovers files in isolated workspace
+              LIST=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/fd-macos-arm64" -- --type f . .)
+              echo "$LIST" | grep -q 'source.json'
+              # 2. jq parses SideStore JSON natively on A12Z
+              VERS=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0].version' source.json)
+              echo "Latest SideStore version via A12Z jq: $VERS"
+              test -n "$VERS"
+              # 3. sd transforms config + rg validates output
+              TRANS=$(printf 'pipeline=slow\n' | ipad-exec --stdin - "$BINS/sd-macos-arm64" -- 'slow' 'a12z-native-fast')
+              MATCH=$(printf '%s\n' "$TRANS" | ipad-exec --stdin - "$BINS/rg-macos-arm64" -- 'a12z-native-fast')
+              echo "Pipeline output: $MATCH"
+              echo "$MATCH" | grep -q 'a12z-native-fast'
+              ;;
+          esac
+
+  telemetry-summary:
+    name: "Post-Matrix iPad Health & JIT Audit"
+    needs: [open-source-matrix]
+    runs-on: [self-hosted, ipad-a12z-bridge]
+    timeout-minutes: 5
+    steps:
+      - name: Verify iPad CIWorker Health, Zero Wedge & JIT Arena
         shell: bash
         run: |
           set -euo pipefail
           export PATH="/opt/ipad-ci/bin:$PATH"
-          BINS="/opt/ipad-ci/bins"
-          TMP_SAMPLE=$(mktemp)
-          trap 'rm -f "$TMP_SAMPLE"' EXIT
-          REMOTE_SAMPLE="/Documents/CI/work/ci-rg-sample-${GITHUB_RUN_ID}.txt"
-          printf 'alpha=1\nbeta=2\nERROR_MARKER=a12z_ok\ngamma=3\n' > "$TMP_SAMPLE"
-
-          ipad-exec "$BINS/rg-macos-arm64" -- --version
-          MATCH=$(ipad-exec --push "$TMP_SAMPLE:$REMOTE_SAMPLE" "$BINS/rg-macos-arm64" -- 'ERROR_MARKER=[a-z0-9_]+' "$REMOTE_SAMPLE")
-          echo "rg match: $MATCH"
-          echo "$MATCH" | grep -q 'ERROR_MARKER=a12z_ok'
-
-          ipad-exec "$BINS/fd-macos-arm64" -- --version
-          FOUND=$(ipad-exec "$BINS/fd-macos-arm64" -- --max-depth 1 "ci-rg-sample-${GITHUB_RUN_ID}" /Documents/CI/work)
-          echo "fd found: $FOUND"
-          echo "$FOUND" | grep -q "ci-rg-sample-${GITHUB_RUN_ID}.txt"
-
-      - name: Post-Run iPad Telemetry
-        shell: bash
-        run: |
-          export PATH="/opt/ipad-ci/bin:$PATH"
-          ipad-exec --health
+          H=$(ipad-exec --health --json)
+          echo "$H"
+          python3 -c 'import json,sys; h=json.loads(sys.argv[1]); assert h["ok"] and h["jit_ready"] and not h["wedged"], h' "$H"
