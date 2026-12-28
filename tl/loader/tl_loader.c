@@ -70,6 +70,7 @@ struct TlImage {
     int has_main;
     int linked;
     int in_registry;
+    int mapped_mode; /* 0 = unmapped, 1 = aliased, 2 = data_inplace, 3 = map_fixed */
     int init_state; /* 0 = uninitialized, 1 = initializing, 2 = initialized, 3 = interrupted/failed */
     pthread_t init_thread;
     pthread_key_t tlv_key;
@@ -145,6 +146,18 @@ static int g_loading_is_dlopen; /* 1 while load_and_link() is loading a dynamic 
 static _Thread_local int g_in_load_and_link; /* 1 on thread holding g_lock inside load_and_link() */
 static TlImage *g_pending[512];
 static int g_npending;
+static TlImage *g_pending_main; /* MH_EXECUTE staged in Phase 1 before registry publication */
+typedef struct TlArenaMark {
+    size_t used;
+    uint8_t *stub_page;
+    uint8_t *stub_end;
+    uint8_t *stub_next;
+    int nmissing;
+    int saved_inplace;
+    int saved_alias;
+} TlArenaMark;
+static TlArenaMark g_tx_mark;
+static int g_tx_has_mark;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct TlVisitSet {
@@ -630,6 +643,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
     if (base == MAP_FAILED) { set_err(err, errlen, "%s: no address space (%s)", im->path, strerror(errno)); return -1; }
     im->base = base;
     im->slide = (int64_t)((uint64_t)base - im->vmmin);
+    im->mapped_mode = 1;
     for (int i = 0; i < im->nsegs; i++) {
         TlSeg *g = &im->segs[i];
         if (!g->vmsize) continue;
@@ -641,6 +655,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
             uint8_t *rx = region_take(span);
             if (!rx) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
             code_write(rx, im->slice + g->fileoff, copy);
+            if (span > copy) memset(rx + g_host->rw_diff + copy, 0, (size_t)(span - copy));
             rewrite_exec_segment_arm83(im, g, rx, copy);
             code_finish(rx, span);
             if (alias_code(dst, rx, span)) { set_err(err, errlen, "%s: cannot map code segment %s", im->path, g->name); return -1; }
@@ -650,6 +665,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
             memcpy(dst, im->slice + g->fileoff, copy);
         }
     }
+    im->mapped_mode = 1;
     return 0;
 }
 
@@ -661,6 +677,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
     if (!base) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
     im->base = base;
     im->slide = (int64_t)((uint64_t)base - im->vmmin);
+    im->mapped_mode = (g_data_inplace == 1) ? 2 : 3;
     for (int i = 0; i < im->nsegs; i++) {
         TlSeg *g = &im->segs[i];
         if (!g->vmsize) continue;
@@ -669,11 +686,13 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
         uint64_t copy = g->filesize < g->vmsize ? g->filesize : g->vmsize;
         if (g->fileoff + copy > im->slicelen) { set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name); return -1; }
         if (g->prot & VM_PROT_EXECUTE) {
-            code_write(dst, im->slice + g->fileoff, copy); /* the rest of the region is still zero: it is never reused */
+            code_write(dst, im->slice + g->fileoff, copy);
+            if (span > copy) memset(dst + g_host->rw_diff + copy, 0, (size_t)(span - copy));
             rewrite_exec_segment_arm83(im, g, dst, copy);
             code_finish(dst, span);
         } else {
             if (g_data_inplace == 1) {
+                im->mapped_mode = 2;
                 /* The region's own pages, made writable; the debugger's marks and old contents cleared. */
                 if (inplace_writable(dst, span)) { set_err(err, errlen, "%s: cannot make segment %s writable", im->path, g->name); return -1; }
                 memset(dst, 0, span);
@@ -689,6 +708,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
                 tl_log("data over the executable region refused (%s): trying data in place", strerror(errno));
                 g_data_inplace = inplace_works() ? 1 : 0;
                 if (g_data_inplace == 1) {
+                    im->mapped_mode = 2;
                     i--;
                     continue;
                 }
@@ -699,6 +719,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
             }
             if (p != dst) { set_err(err, errlen, "%s: cannot place segment %s (%s)", im->path, g->name, strerror(errno)); return -1; }
             if (g_code_alias < 0) g_code_alias = 0;
+            im->mapped_mode = 3;
             memcpy(dst, im->slice + g->fileoff, copy);
         }
     }
@@ -737,7 +758,10 @@ static int expand_path_with_exe(const TlImage *im, const TlImage *exe, const cha
 }
 
 static int expand_path(TlImage *im, const char *in, char *out, size_t len) {
-    return expand_path_with_exe(im, main_of(im->ns), in, out, len);
+    const TlImage *exe = (g_in_load_and_link && g_pending_main && g_pending_main->ns == im->ns)
+        ? g_pending_main
+        : main_of(im->ns);
+    return expand_path_with_exe(im, exe, in, out, len);
 }
 
 static int load_deps(TlImage *im, char *err, size_t errlen) {
@@ -2944,14 +2968,74 @@ static void register_swift(TlImage *im) {
     if (any && !(protos && confs && types)) tl_log("%s uses Swift, but the Swift runtime is not loaded", im->path);
 }
 
+static int slice_has_section(const TlImage *im, const char *seg, const char *name) {
+    if (!im || !im->slice || !im->fmh) return 0;
+    FOR_EACH_CMD(im, lc) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *s = (const void *)lc;
+        const struct section_64 *sect = (const void *)(s + 1);
+        for (uint32_t i = 0; i < s->nsects; i++) {
+            if (!strncmp(sect[i].segname, seg, 16) && !strncmp(sect[i].sectname, name, 16)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int slice_has_objc(const TlImage *im) {
+    return slice_has_section(im, "__DATA", "__objc_imageinfo") ||
+           slice_has_section(im, "__DATA_CONST", "__objc_imageinfo");
+}
+
+static int slice_has_swift(const TlImage *im) {
+    return slice_has_section(im, "__TEXT", "__swift5_protos") ||
+           slice_has_section(im, "__TEXT", "__swift5_proto") ||
+           slice_has_section(im, "__TEXT", "__swift5_types");
+}
+
+/* Pure read-only scan of an image's export trie before JIT mapping to reject forbidden resolvers at 0 B arena cost. */
+static int trie_has_resolver(const uint8_t *start, uint32_t size) {
+    if (!start || !size) return 0;
+    const uint8_t *end = start + size;
+    uint32_t stack[512];
+    int sp = 0;
+    stack[sp++] = 0;
+    int steps = 0;
+    while (sp > 0 && steps < 65536) {
+        steps++;
+        uint32_t off = stack[--sp];
+        if (off >= size) continue;
+        const uint8_t *p = start + off;
+        const uint8_t *q = p;
+        uint64_t term = read_uleb(&q, end);
+        if (term) {
+            const uint8_t *tq = q;
+            uint64_t flags = read_uleb(&tq, end);
+            if (!(flags & EXPORT_SYMBOL_FLAGS_REEXPORT) && (flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER)) {
+                return 1;
+            }
+        }
+        const uint8_t *kids = q + term;
+        if (kids >= end) continue;
+        uint8_t n = *kids++;
+        for (int i = 0; i < n && kids < end; i++) {
+            size_t el = strnlen((const char *)kids, (size_t)(end - kids));
+            if (kids + el >= end) break;
+            kids += el + 1;
+            uint64_t child_off = read_uleb(&kids, end);
+            if (child_off > 0 && child_off < size && sp < (int)(sizeof stack / sizeof *stack)) {
+                stack[sp++] = (uint32_t)child_off;
+            }
+        }
+    }
+    return 0;
+}
+
 static int has_objc(TlImage *im) {
-    return find_section(im, "__DATA", "__objc_imageinfo", NULL) || find_section(im, "__DATA_CONST", "__objc_imageinfo", NULL);
+    return slice_has_objc(im);
 }
 
 static int has_swift(TlImage *im) {
-    return find_section(im, "__TEXT", "__swift5_protos", NULL) ||
-           find_section(im, "__TEXT", "__swift5_proto", NULL) ||
-           find_section(im, "__TEXT", "__swift5_types", NULL);
+    return slice_has_swift(im);
 }
 
 typedef struct ProgramVars {
@@ -3237,9 +3321,14 @@ static void detach_and_release_batch(TlImage **cands, int n) {
     if (g_active_exec != NULL) {
         for (int i = 0; i < n; i++) {
             if (cands[i] && !keep[i]) {
-                cands[i]->retired_next = g_retired_images;
-                g_retired_images = cands[i];
-                g_nretired++;
+                if (cands[i]->base == NULL && !cands[i]->in_registry) {
+                    /* Unmapped/unpublished Phase 1 image: never visible to readers, free immediately without consuming retired slots. */
+                    release_image_resources(cands[i]);
+                } else {
+                    cands[i]->retired_next = g_retired_images;
+                    g_retired_images = cands[i];
+                    g_nretired++;
+                }
             }
         }
     } else {
@@ -3402,15 +3491,23 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     }
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
-    im->fd = open(path, O_RDONLY);
+    im->fd = open(path, O_RDONLY | O_NONBLOCK);
     if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); if (im->fd >= 0) close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        set_err(err, errlen, "cannot load %s: not a regular non-empty Mach-O file", path);
+        close(im->fd);
+        free(im->path);
+        free(im->dir);
+        free(im);
+        return NULL;
+    }
     im->file_dev = st.st_dev;
     im->file_ino = st.st_ino;
     im->file_mtimespec = st.st_mtimespec;
     im->maplen = (size_t)st.st_size;
     im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
     if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
-    if (parse(im, err, errlen) || map_segments(im, err, errlen)) {
+    if (parse(im, err, errlen)) {
         munmap(im->map, im->maplen);
         close(im->fd);
         for (int i = 0; i < im->ndeps; i++) free(im->deps[i].install_name);
@@ -3420,20 +3517,50 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
         free(im);
         return NULL;
     }
-    /* Publish into registry tables under g_reg_lock wrlock only after map/parse succeed. */
-    pthread_rwlock_wrlock(&g_reg_lock);
-    if (im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
-        if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
-        if (im->ns == 0) g_main = im;
+    /* Phase 1 validation BEFORE touching the JIT arena or publishing into global registries. */
+    for (int s = 0; s < im->nsegs; s++) {
+        TlSeg *g = &im->segs[s];
+        if (!g->vmsize) continue;
+        uint64_t copy = g->filesize < g->vmsize ? g->filesize : g->vmsize;
+        if (g->fileoff + copy > im->slicelen) {
+            set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name);
+            release_image_resources(im);
+            return NULL;
+        }
     }
-    im->in_registry = 1;
-    im->next = g_images;
-    g_images = im;
-    g_order[g_norder] = im;
-    g_norder++;
-    pthread_rwlock_unlock(&g_reg_lock);
+    if (g_host->require_snapshot) {
+        if (slice_has_objc(im)) {
+            set_err(err, errlen, "%s: Objective-C image cannot be safely snapshotted/reset for multi-run CI", im->path);
+            release_image_resources(im);
+            return NULL;
+        }
+        if (slice_has_swift(im)) {
+            set_err(err, errlen, "%s: Swift metadata image cannot be safely snapshotted/reset for multi-run CI", im->path);
+            release_image_resources(im);
+            return NULL;
+        }
+        size_t wtotal = 0;
+        for (int s = 0; s < im->nsegs; s++) {
+            TlSeg *g = &im->segs[s];
+            if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+            wtotal += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+        }
+        if (wtotal > (64u << 20)) {
+            set_err(err, errlen, "%s: writable segments exceed snapshot budget (%zu MiB > 64 MiB); rejected before mapping",
+                    im->path, wtotal >> 20);
+            release_image_resources(im);
+            return NULL;
+        }
+    }
+    if (g_host->forbid_resolvers && trie_has_resolver(im->trie, im->trie_size)) {
+        set_err(err, errlen, "%s: unsupported Mach-O export resolver in CI mode", im->path);
+        release_image_resources(im);
+        return NULL;
+    }
+    if (im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen && !g_pending_main) {
+        g_pending_main = im;
+    }
     g_pending[g_npending++] = im;
-    if (g_host->verbose) tl_log("mapped %s at %p (%#llx bytes)", path, im->base, (unsigned long long)im->vmsize);
     if (load_deps(im, err, errlen)) return NULL;
     return im;
 }
@@ -3472,12 +3599,57 @@ static void rollback_batch(TlImage **batch, int n) {
 
 static void rollback_pending_locked(void) {
     int n = g_npending;
-    if (n <= 0) return;
+    if (n <= 0) {
+        g_pending_main = NULL;
+        g_tx_has_mark = 0;
+        return;
+    }
     TlImage *batch[512];
     if (n > (int)(sizeof batch / sizeof *batch)) n = (int)(sizeof batch / sizeof *batch);
     memcpy(batch, g_pending, (size_t)n * sizeof *batch);
     g_npending = 0;
+    g_pending_main = NULL;
+
+    /* Reclaim JIT arena reservation if every mapped segment in this failed transaction can be cleanly restored. */
+    int can_rewind = g_tx_has_mark && g_active_exec == NULL &&
+                     g_data_inplace == g_tx_mark.saved_inplace &&
+                     g_code_alias == g_tx_mark.saved_alias;
+    for (int i = 0; i < n; i++) {
+        TlImage *im = batch[i];
+        if (!im || !im->base || im->mapped_mode == 0) continue;
+        if (im->mapped_mode == 1) {
+            if (g_active_exec == NULL) {
+                munmap(im->base, im->vmsize);
+                im->base = NULL;
+            } else {
+                can_rewind = 0;
+            }
+        } else if (im->mapped_mode == 2) {
+            if (can_rewind) {
+                for (int s = 0; s < im->nsegs; s++) {
+                    TlSeg *g = &im->segs[s];
+                    if (!g->vmsize || (g->prot & VM_PROT_EXECUTE)) continue;
+                    uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+                    vm_address_t dst = (vm_address_t)(g->vmaddr + im->slide);
+                    if (vm_protect(mach_task_self(), dst, (vm_size_t)span, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+                        can_rewind = 0;
+                        break;
+                    }
+                }
+            }
+        } else {
+            can_rewind = 0;
+        }
+    }
     rollback_batch(batch, n);
+    if (can_rewind && g_host) {
+        g_host->used = g_tx_mark.used;
+        g_stub_page = g_tx_mark.stub_page;
+        g_stub_end = g_tx_mark.stub_end;
+        g_stub_next = g_tx_mark.stub_next;
+        g_nmissing = g_tx_mark.nmissing;
+    }
+    g_tx_has_mark = 0;
 }
 
 typedef struct TlLoadTx {
@@ -3492,6 +3664,8 @@ static void load_tx_cleanup(void *arg) {
         rollback_pending_locked();
         if (tx->init_order) visit_free(tx->init_order);
     }
+    g_pending_main = NULL;
+    g_tx_has_mark = 0;
     g_in_load_and_link = 0;
     pthread_mutex_unlock(&g_lock);
     pthread_setcancelstate(tx->old_cancel, NULL);
@@ -3503,6 +3677,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
                                      char *err, size_t errlen) {
     *run_init_out = 0;
     g_npending = 0;
+    g_pending_main = NULL;
+    g_tx_has_mark = 0;
     g_loading_ns = ns;
     g_loading_is_dlopen = !allow_defer;
     if (allow_defer && ns == 0) {
@@ -3518,6 +3694,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         set_err(err, errlen, "cannot find %s", path);
         return NULL;
     }
+    /* Phase 1: Stage, parse, resolve dependencies, and validate all preconditions at 0 B JIT arena cost. */
     TlImage *exe = load_one(real, err, errlen);
     int n = g_npending;
     TlImage *batch[512];
@@ -3526,84 +3703,26 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         rollback_pending_locked();
         return NULL;
     }
+    if (g_norder + n > (int)(sizeof g_order / sizeof *g_order)) {
+        set_err(err, errlen, "loader image registry capacity exceeded (%d+%d)", (int)g_norder, n);
+        rollback_pending_locked();
+        return NULL;
+    }
+    /* Verify JIT arena capacity before mapping any image in the batch. */
+    size_t total_jit_need = 0;
     for (int i = 0; i < n; i++) {
-        if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
+        size_t need = (size_t)((batch[i]->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+        if (need > g_host->size || total_jit_need > g_host->size - need) {
+            set_err(err, errlen, "%s: the executable region is full", batch[i]->path);
             rollback_pending_locked();
             return NULL;
         }
+        total_jit_need += need;
     }
-    register_unwinder();
-    for (int i = 0; i < n; i++) {
-        chromium_fixups(batch[i]);
-        node_platform_fixups(batch[i]);
-        cyberpunk_fixups(batch[i]);
-    }
-    if (g_host->image_linked)
-        for (int i = 0; i < n; i++) g_host->image_linked(batch[i]);
-    const struct mach_header *mhs[512];
-    const char *paths[512];
-    int nobjc = 0;
-    for (int i = n - 1; i >= 0; i--) /* libraries first, as dyld hands them over */
-        if (has_objc(batch[i])) mhs[nobjc] = (const void *)batch[i]->base, paths[nobjc++] = batch[i]->path;
-    if (g_host->require_snapshot) {
-        if (nobjc) {
-            set_err(err, errlen, "%s: Objective-C image cannot be safely snapshotted/reset for multi-run CI", paths[0]);
-            rollback_pending_locked();
-            return NULL;
-        }
-        for (int i = 0; i < n; i++) {
-            if (has_swift(batch[i])) {
-                set_err(err, errlen, "%s: Swift metadata image cannot be safely snapshotted/reset for multi-run CI", batch[i]->path);
-                rollback_pending_locked();
-                return NULL;
-            }
-        }
-    }
-    if (g_host->snapshot_data) {
-        for (int i = 0; i < n; i++) {
-            TlImage *im = batch[i];
-            if (!im || im->has_clean_snap || has_objc(im)) continue;
-            size_t total = 0;
-            for (int s = 0; s < im->nsegs; s++) {
-                TlSeg *g = &im->segs[s];
-                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
-                total += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
-            }
-            if (total == 0) {
-                im->has_clean_snap = 1;
-                continue;
-            }
-            if (total > (64u << 20)) continue;
-            int ok = 1;
-            for (int s = 0; s < im->nsegs; s++) {
-                TlSeg *g = &im->segs[s];
-                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
-                uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
-                uint8_t *snap = malloc((size_t)span);
-                if (!snap) { ok = 0; break; }
-                memcpy(snap, (uint8_t *)(g->vmaddr + im->slide), (size_t)span);
-                im->clean_segs[s] = snap;
-                im->clean_sizes[s] = span;
-            }
-            if (!ok) {
-                for (int s = 0; s < im->nsegs; s++) {
-                    free(im->clean_segs[s]);
-                    im->clean_segs[s] = NULL;
-                    im->clean_sizes[s] = 0;
-                }
-            } else {
-                im->has_clean_snap = 1;
-            }
-        }
-    }
-    if (g_host->require_snapshot) {
-        for (int i = 0; i < n; i++) {
-            if (!batch[i]->has_clean_snap) {
-                set_err(err, errlen, "%s: writable segments exceed snapshot budget or failed allocation; rejected before init", batch[i]->path);
-                rollback_pending_locked();
-                return NULL;
-            }
-        }
+    if (total_jit_need > g_host->size - g_host->used) {
+        set_err(err, errlen, "%s: the executable region is full", exe->path);
+        rollback_pending_locked();
+        return NULL;
     }
     int defer = allow_defer && g_host->defer_init;
     if (!defer && prepare_init_order(exe, init_order) != 0) {
@@ -3625,8 +3744,12 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
             return NULL;
         }
     }
+    int nobjc_pre = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        if (slice_has_objc(batch[i])) nobjc_pre++;
+    }
     void (*objc_map)(unsigned, const char *const *, const struct mach_header *const *) = NULL;
-    if (nobjc) {
+    if (nobjc_pre) {
         objc_map = dlsym(RTLD_DEFAULT, "_objc_map_images");
         if (!objc_map) {
             visit_free(init_order);
@@ -3635,6 +3758,131 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
             return NULL;
         }
     }
+    /* Pre-allocate writable snapshot buffers before touching the JIT arena. */
+    if (g_host->snapshot_data) {
+        for (int i = 0; i < n; i++) {
+            TlImage *im = batch[i];
+            if (!im || im->has_clean_snap || slice_has_objc(im)) continue;
+            size_t total = 0;
+            for (int s = 0; s < im->nsegs; s++) {
+                TlSeg *g = &im->segs[s];
+                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                total += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+            }
+            if (total == 0) continue;
+            if (total > (64u << 20)) continue;
+            int ok = 1;
+            for (int s = 0; s < im->nsegs; s++) {
+                TlSeg *g = &im->segs[s];
+                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+                uint8_t *snap = malloc((size_t)span);
+                if (!snap) { ok = 0; break; }
+                im->clean_segs[s] = snap;
+                im->clean_sizes[s] = span;
+            }
+            if (!ok) {
+                for (int s = 0; s < im->nsegs; s++) {
+                    free(im->clean_segs[s]);
+                    im->clean_segs[s] = NULL;
+                    im->clean_sizes[s] = 0;
+                }
+                if (g_host->require_snapshot) {
+                    set_err(err, errlen, "%s: writable segments exceed snapshot budget or failed allocation; rejected before mapping", im->path);
+                    visit_free(init_order);
+                    rollback_pending_locked();
+                    return NULL;
+                }
+            }
+        }
+    }
+
+    /* Phase 2: Map segments into JIT arena, publish, fixup, setup TLV, capture clean snapshots, and commit. */
+    g_tx_mark = (TlArenaMark){
+        .used = g_host->used,
+        .stub_page = g_stub_page,
+        .stub_end = g_stub_end,
+        .stub_next = g_stub_next,
+        .nmissing = g_nmissing,
+        .saved_inplace = g_data_inplace,
+        .saved_alias = g_code_alias,
+    };
+    g_tx_has_mark = 1;
+
+    for (int i = 0; i < n; i++) {
+        if (map_segments(batch[i], err, errlen)) {
+            visit_free(init_order);
+            rollback_pending_locked();
+            return NULL;
+        }
+        if (g_host->verbose) tl_log("mapped %s at %p (%#llx bytes)", batch[i]->path, batch[i]->base, (unsigned long long)batch[i]->vmsize);
+    }
+    if (n > 0) {
+        pthread_rwlock_wrlock(&g_reg_lock);
+        for (int i = 0; i < n; i++) {
+            TlImage *im = batch[i];
+            if (im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
+                if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
+                if (im->ns == 0) g_main = im;
+            }
+            im->in_registry = 1;
+            im->next = g_images;
+            g_images = im;
+            g_order[g_norder++] = im;
+        }
+        pthread_rwlock_unlock(&g_reg_lock);
+    }
+    for (int i = 0; i < n; i++) {
+        if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
+            visit_free(init_order);
+            rollback_pending_locked();
+            return NULL;
+        }
+    }
+    register_unwinder();
+    for (int i = 0; i < n; i++) {
+        chromium_fixups(batch[i]);
+        node_platform_fixups(batch[i]);
+        cyberpunk_fixups(batch[i]);
+    }
+    if (g_host->image_linked)
+        for (int i = 0; i < n; i++) g_host->image_linked(batch[i]);
+
+    if (g_host->snapshot_data) {
+        for (int i = 0; i < n; i++) {
+            TlImage *im = batch[i];
+            if (!im || im->has_clean_snap || has_objc(im)) continue;
+            size_t total = 0;
+            int all_allocated = 1;
+            for (int s = 0; s < im->nsegs; s++) {
+                TlSeg *g = &im->segs[s];
+                if (!g->vmsize || !(g->prot & VM_PROT_WRITE) || (g->prot & VM_PROT_EXECUTE) || !strcmp(g->name, "__LINKEDIT")) continue;
+                uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+                total += (size_t)span;
+                if (!im->clean_segs[s] || im->clean_sizes[s] != span) { all_allocated = 0; break; }
+                memcpy(im->clean_segs[s], (uint8_t *)(g->vmaddr + im->slide), (size_t)span);
+            }
+            if (total == 0 || (total <= (64u << 20) && all_allocated)) {
+                im->has_clean_snap = 1;
+            }
+        }
+    }
+    if (g_host->require_snapshot) {
+        for (int i = 0; i < n; i++) {
+            if (!batch[i]->has_clean_snap) {
+                set_err(err, errlen, "%s: writable segments missing snapshot after fixup; rejected before init", batch[i]->path);
+                visit_free(init_order);
+                rollback_pending_locked();
+                return NULL;
+            }
+        }
+    }
+    const struct mach_header *mhs[512];
+    const char *paths[512];
+    int nobjc = 0;
+    for (int i = n - 1; i >= 0; i--) /* libraries first, as dyld hands them over */
+        if (has_objc(batch[i])) mhs[nobjc] = (const void *)batch[i]->base, paths[nobjc++] = batch[i]->path;
+
     /* Past all fallible checks: safe to commit irreversible host runtime registrations, linked flags, and active pins. */
     for (int i = 0; i < n; i++) register_swift(batch[i]);
     for (int i = 0; i < n; i++)
@@ -3654,6 +3902,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     }
     pthread_rwlock_unlock(&g_reg_lock);
     g_npending = 0;
+    g_pending_main = NULL;
+    g_tx_has_mark = 0;
     *run_init_out = !defer;
     return exe;
 }
@@ -4045,7 +4295,7 @@ static void *rt_dlopen(const char *path, int mode) {
     }
     if (!is_system_path(path)) {
         struct stat st;
-        if (stat(path, &st) == 0) {
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
             char err[1024] = "";
             TlImage *im = load_library_in(path, ns, err, sizeof err);
             if (!im) { rt_set_dlerror("%s", err); tl_log("dlopen %s: %s", path, err); return NULL; }
@@ -4056,7 +4306,7 @@ static void *rt_dlopen(const char *path, int mode) {
         if (!strchr(path, '/') && exe) {
             char beside[PATH_MAX];
             snprintf(beside, sizeof beside, "%s/%s", exe->dir, path);
-            if (stat(beside, &st) == 0) {
+            if (stat(beside, &st) == 0 && S_ISREG(st.st_mode)) {
                 char err[1024] = "";
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: beside %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);
@@ -4064,7 +4314,7 @@ static void *rt_dlopen(const char *path, int mode) {
                 return im;
             }
             snprintf(beside, sizeof beside, "%s/../Frameworks/%s", exe->dir, path);
-            if (stat(beside, &st) == 0) {
+            if (stat(beside, &st) == 0 && S_ISREG(st.st_mode)) {
                 char err[1024] = "";
                 TlImage *im = load_library_in(beside, ns, err, sizeof err);
                 if (cp_trace) tl_log("dlopen trace: fw %s -> %p (%s)", beside, (void *)im, im ? "OK" : err);

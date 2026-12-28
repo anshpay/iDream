@@ -1100,6 +1100,11 @@ final class CIWorker: ObservableObject {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
                 return
             }
+            var binSt = stat()
+            if stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must be a regular file"], on: conn, connID: connID)
+                return
+            }
 
             let rawArgs: [String]
             if let presentArgs = json["args"], !(presentArgs is NSNull) {
@@ -1183,6 +1188,11 @@ final class CIWorker: ObservableObject {
                 }
                 if violatesJobsContainment(safeIn, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                     sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
+                    return
+                }
+                var inSt = stat()
+                if stat(safeIn, &inSt) == 0 && (inSt.st_mode & S_IFMT) != S_IFREG {
+                    sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path must be a regular file"], on: conn, connID: connID)
                     return
                 }
                 resolvedStdinPath = safeIn
