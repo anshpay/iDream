@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.26",
+          "buildVersion": "338",
+          "date": "2026-12-28T10:11:24Z",
+          "localizedDescription": "CIWorker v0.0.26 (build 338): class-level callback fencing, cancellation-safe loader transactions, relative arg containment/fencing, and strict 64-connection accounting.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.26/iDream-v0.0.26-build338.ipa",
+          "size": 17324699,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.25",
           "buildVersion": "336",
           "date": "2026-12-28T09:42:17Z",
@@ -220,7 +229,11 @@
           "NSLocationWhenInUseUsageDescription": "iDream needs Location access to forward your iPad GPS coordinates to Find My and Maps in your virtual Mac.",
           "NSMicrophoneUsageDescription": "iDream needs Microphone access to pass live audio input into your virtual Mac."
         }
-      }
+      },
+      "version": "0.0.26",
+      "versionDate": "2026-12-28T10:11:24Z",
+      "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.26/iDream-v0.0.26-build338.ipa",
+      "size": 17324699
     }
   ],
   "news": []
