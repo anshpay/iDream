@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.30",
+          "buildVersion": "346",
+          "date": "2026-12-28T12:02:12Z",
+          "localizedDescription": "CIWorker v0.0.30 (build 346): pending-main dylib freshness consistency, libc assert/stack-chk/fortify/err/std::terminate interception, Phase-1 LC_MAIN validation, relative symlink fencing, and nested workspace cleanup scoping.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.30/iDream-v0.0.30-build346.ipa",
+          "size": 17333553,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.29",
           "buildVersion": "344",
           "date": "2026-12-28T11:36:52Z",
@@ -257,10 +266,10 @@
           "NSMicrophoneUsageDescription": "iDream needs Microphone access to pass live audio input into your virtual Mac."
         }
       },
-      "version": "0.0.29",
-      "versionDate": "2026-12-28T11:36:52Z",
-      "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.29/iDream-v0.0.29-build344.ipa",
-      "size": 17330678
+      "version": "0.0.30",
+      "versionDate": "2026-12-28T12:02:12Z",
+      "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.30/iDream-v0.0.30-build346.ipa",
+      "size": 17333553
     }
   ],
   "news": []
