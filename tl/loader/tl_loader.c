@@ -3311,8 +3311,23 @@ static int collect_stale_tree_rec(TlImage *im, const TlImage *expected_main, uin
     return stale;
 }
 
+static int is_pending_image(const TlImage *im) {
+    if (!im) return 0;
+    for (int i = 0; i < g_npending; i++) {
+        if (g_pending[i] == im) return 1;
+    }
+    return 0;
+}
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     struct stat st;
+    /* Reuse images already mapped in the active load transaction (diamond & cyclic deps) before checking cache freshness. */
+    for (int i = 0; i < g_npending; i++) {
+        TlImage *im = g_pending[i];
+        if (im && im->ns == g_loading_ns && !strcmp(im->path, path)) {
+            return im;
+        }
+    }
     TlImage *stale = NULL;
     const TlImage *stale_expected_main = NULL;
     for (TlImage *im = g_images; im; im = im->next) {
@@ -3349,7 +3364,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
             return NULL;
         }
         for (int i = 0; i < to_evict.count; i++) {
-            if (image_is_pinned_active(to_evict.items[i])) {
+            if (image_is_pinned_active(to_evict.items[i]) || is_pending_image(to_evict.items[i])) {
                 set_err(err, errlen, "cannot replace active loaded image %s during execution", to_evict.items[i]->path);
                 visit_free(&vs_d);
                 visit_free(&to_evict);

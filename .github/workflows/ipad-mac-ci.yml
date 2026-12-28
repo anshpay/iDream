@@ -203,10 +203,13 @@ jobs:
               # 1. fd discovers files in isolated workspace
               LIST=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/fd-macos-arm64" -- --type f . .)
               echo "$LIST" | grep -q 'source.json'
-              # 2. jq parses SideStore JSON natively on A12Z
+              # 2. jq parses SideStore JSON natively on A12Z and verify live release downloadURL returns HTTP 200
               VERS=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0].version' source.json)
-              echo "Latest SideStore version via A12Z jq: $VERS"
+              DL_URL=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0].downloadURL' source.json)
+              echo "Latest SideStore version via A12Z jq: $VERS ($DL_URL)"
               test -n "$VERS"
+              test -n "$DL_URL"
+              curl -fsSIL -o /dev/null "$DL_URL"
               # 3. sd transforms config + rg validates output
               TRANS=$(printf 'pipeline=slow\n' | ipad-exec --stdin - "$BINS/sd-macos-arm64" -- 'slow' 'a12z-native-fast')
               MATCH=$(printf '%s\n' "$TRANS" | ipad-exec --stdin - "$BINS/rg-macos-arm64" -- 'a12z-native-fast')

@@ -458,21 +458,62 @@ static void ci_reclaim_guest_pthread_keys(void) {
     }
 }
 
+/* Virtualize all guest signal registrations in CI mode so guest function pointers are NEVER installed into the
+   host process signal table (no async host-thread callback can outlive guest execution, timeout, or teardown). */
+static pthread_mutex_t g_ci_sig_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sigaction g_ci_guest_sigs[NSIG];
+static uint8_t g_ci_guest_sigs_valid[NSIG];
+
+static void ci_reset_guest_signals(void) {
+    pthread_mutex_lock(&g_ci_sig_mu);
+    memset(g_ci_guest_sigs, 0, sizeof g_ci_guest_sigs);
+    memset(g_ci_guest_sigs_valid, 0, sizeof g_ci_guest_sigs_valid);
+    for (int sig = 1; sig < NSIG; sig++) {
+        g_ci_guest_sigs[sig].sa_handler = (sig == SIGPIPE) ? SIG_IGN : SIG_DFL;
+    }
+    pthread_mutex_unlock(&g_ci_sig_mu);
+}
+
 static int guest_sigaction(int sig, const struct sigaction *act, struct sigaction *oact) {
-    /* Protect tl_arm83's SIGILL handler from guest replacement while CI is active. */
-    if (atomic_load(&g_ci_job_active) && sig == SIGILL && act != NULL) {
+    if (!atomic_load(&g_ci_job_active)) return sigaction(sig, act, oact);
+    if (sig <= 0 || sig >= NSIG) {
         errno = EINVAL;
         return -1;
     }
-    return sigaction(sig, act, oact);
+    if (act != NULL && (sig == SIGKILL || sig == SIGSTOP || sig == SIGILL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&g_ci_sig_mu);
+    if (oact != NULL) {
+        if (g_ci_guest_sigs_valid[sig]) {
+            *oact = g_ci_guest_sigs[sig];
+        } else {
+            memset(oact, 0, sizeof *oact);
+            oact->sa_handler = (sig == SIGPIPE) ? SIG_IGN : SIG_DFL;
+        }
+    }
+    if (act != NULL) {
+        g_ci_guest_sigs[sig] = *act;
+        g_ci_guest_sigs_valid[sig] = 1;
+    }
+    pthread_mutex_unlock(&g_ci_sig_mu);
+    return 0;
 }
 
 static void (*guest_signal(int sig, void (*func)(int)))(int) {
-    if (atomic_load(&g_ci_job_active) && sig == SIGILL) {
+    if (!atomic_load(&g_ci_job_active)) return signal(sig, func);
+    if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP || sig == SIGILL) {
         errno = EINVAL;
         return SIG_ERR;
     }
-    return signal(sig, func);
+    struct sigaction act, oact;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = func;
+    sigemptyset(&act.sa_mask);
+    act.sa_flags = SA_RESTART;
+    if (guest_sigaction(sig, &act, &oact) != 0) return SIG_ERR;
+    return oact.sa_handler;
 }
 
 static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
@@ -956,6 +997,9 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_objc_setEnumerationMutationHandler",
         "_sigvec",
         "_sigset",
+        "_alarm",
+        "_ualarm",
+        "_setitimer",
         "_malloc_logger",
         "__malloc_logger",
         "_malloc_zone_register",
@@ -1296,6 +1340,7 @@ int henge_tl_run_ci(const char *path,
             return -1;
         }
         if (g_ci_log_fd < 0) g_ci_log_fd = dup(2);
+        (void)signal(SIGPIPE, SIG_IGN);
         memset(&g_ci_host, 0, sizeof g_ci_host);
         tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
         g_ci_host.map_install_name = tl_ios_map_install_name;
@@ -1581,15 +1626,7 @@ int henge_tl_run_ci(const char *path,
     optreset = 1;
     opterr = 1;
     mode_t saved_umask = umask(0022);
-    /* Snapshot all catchable process signal dispositions (including SIGILL owned by tl_arm83)
-       so no guest signal()/sigaction() callback can survive past quiescence. */
-    struct sigaction saved_sigs[NSIG];
-    uint8_t saved_sigs_valid[NSIG];
-    memset(saved_sigs_valid, 0, sizeof saved_sigs_valid);
-    for (int sig = 1; sig < NSIG; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP) continue;
-        if (sigaction(sig, NULL, &saved_sigs[sig]) == 0) saved_sigs_valid[sig] = 1;
-    }
+    ci_reset_guest_signals();
     atomic_store(&exit_code, -1);
     atomic_store(&g_ci_worker_exited, 0);
     atomic_store(&g_ci_worker_exit_code, 0);
@@ -1667,6 +1704,12 @@ int henge_tl_run_ci(const char *path,
     atomic_store(&g_ci_jit_used, g_ci_host.used);
 
     if (timed_out || joiner_failed || join_rc != 0 || orphaned_threads > 0) {
+        /* Disarm any process-wide interval timers as defense in depth before early return. */
+        struct itimerval zero_it;
+        memset(&zero_it, 0, sizeof zero_it);
+        (void)setitimer(ITIMER_REAL, &zero_it, NULL);
+        (void)setitimer(ITIMER_VIRTUAL, &zero_it, NULL);
+        (void)setitimer(ITIMER_PROF, &zero_it, NULL);
         /* Detach pipe drainers first (clearing caller buffer pointers), then restore host stdio & cwd safely. */
         ci_pipe_drain_detach(out_d, out_t);
         ci_pipe_drain_detach(err_d, err_t);
@@ -1708,13 +1751,11 @@ int henge_tl_run_ci(const char *path,
     (void)setitimer(ITIMER_VIRTUAL, &zero_it, NULL);
     (void)setitimer(ITIMER_PROF, &zero_it, NULL);
     /* Confirmed quiescence: main guest thread joined and all spawned guest Mach thread ports are dead.
-       Safe to reclaim guest pthread keys, clear per-job atexit lists, and free deferred retired images. */
+       Safe to reclaim guest pthread keys, clear per-job atexit/signal tables, and free deferred retired images. */
     ci_reclaim_guest_pthread_keys();
     ci_atexit_clear();
+    ci_reset_guest_signals();
     tl_quiesce_reap();
-    for (int sig = 1; sig < NSIG; sig++) {
-        if (saved_sigs_valid[sig]) (void)sigaction(sig, &saved_sigs[sig], NULL);
-    }
     umask(saved_umask);
     fflush(NULL);
     fpurge(stdin);

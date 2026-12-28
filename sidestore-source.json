@@ -23,7 +23,7 @@
           "buildVersion": "338",
           "date": "2026-12-28T10:11:24Z",
           "localizedDescription": "CIWorker v0.0.26 (build 338): class-level callback fencing, cancellation-safe loader transactions, relative arg containment/fencing, and strict 64-connection accounting.",
-          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.26/iDream-v0.0.26-build338.ipa",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.26/261-iDream-v0.0.26-build338.ipa",
           "size": 17324699,
           "minOSVersion": "17.0"
         },

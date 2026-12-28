@@ -61,6 +61,7 @@ final class CIWorker: ObservableObject {
         var expiryTimer: DispatchSourceTimer?
         let conn: NWConnection
         let connID: ObjectIdentifier
+        let cancelFlag: CancelFlag
         let generation: UInt64
         let enqueueUptimeNs: UInt64
         let reqQueueTimeout: Int
@@ -78,6 +79,7 @@ final class CIWorker: ObservableObject {
         init(
             conn: NWConnection,
             connID: ObjectIdentifier,
+            cancelFlag: CancelFlag,
             generation: UInt64,
             enqueueUptimeNs: UInt64,
             reqQueueTimeout: Int,
@@ -94,6 +96,7 @@ final class CIWorker: ObservableObject {
         ) {
             self.conn = conn
             self.connID = connID
+            self.cancelFlag = cancelFlag
             self.generation = generation
             self.enqueueUptimeNs = enqueueUptimeNs
             self.reqQueueTimeout = reqQueueTimeout
@@ -123,6 +126,8 @@ final class CIWorker: ObservableObject {
     private var runGeneration: UInt64 = 0
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var queuedJobList: [ObjectIdentifier: QueuedJob] = [:]
+    private var pendingQueue: [QueuedJob] = []
+    private var execDraining = false
     private var activeSendFinishers: [ObjectIdentifier: () -> Void] = [:]
     private let outboundCond = NSCondition()
     private var outboundSignalGen: UInt64 = 0
@@ -358,6 +363,7 @@ final class CIWorker: ObservableObject {
         self.started = false
         let pending = Array(self.queuedJobList.values)
         self.queuedJobList.removeAll()
+        self.pendingQueue.removeAll()
         for job in pending where job.phase == .queued {
             job.phase = .finished
             job.expiryTimer?.cancel()
@@ -458,6 +464,7 @@ final class CIWorker: ObservableObject {
         job.expiryTimer?.cancel()
         job.expiryTimer = nil
         self.queuedJobList.removeValue(forKey: job.connID)
+        self.pendingQueue.removeAll { $0 === job }
         self.queuedJobs = max(0, self.queuedJobs - 1)
         self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
         job.clearPayload()
@@ -485,8 +492,8 @@ final class CIWorker: ObservableObject {
     }
 
     private func watchQueuedDisconnect(_ conn: NWConnection, job: QueuedJob, remainingDrain: Int = 4096) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: min(4096, max(1, remainingDrain))) { [weak self] data, _, isComplete, error in
-            guard let self, job.phase == .queued else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: min(4096, max(1, remainingDrain))) { [weak self, weak job] data, _, isComplete, error in
+            guard let self, let job, job.phase == .queued else { return }
             if isComplete || error != nil {
                 self.cancelQueuedJobLocked(job, expired: false)
                 return
@@ -854,8 +861,8 @@ final class CIWorker: ObservableObject {
             guard let resolved = resolveContainedPath(cand, allowedRoots: [ciRoot, macAppsRoot]) else {
                 return "Argument path escapes Documents/CI or Documents/Mac Apps"
             }
-            if inJobDir && isWithin(resolved, root: jobsRoot) && resolved != jobsRoot && !isWithin(resolved, root: cwdPath) {
-                return "Argument path escapes current job workspace into another job directory"
+            if inJobDir && isWithin(resolved, root: jobsRoot) && !isWithin(resolved, root: cwdPath) {
+                return "Argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
                 usesSharedMutable = true
@@ -867,8 +874,8 @@ final class CIWorker: ObservableObject {
             if isWithin(canonical, root: supportCanonical) {
                 return "Argument path escapes into protected CIWorker state"
             }
-            if inJobDir && isWithin(canonical, root: jobsRoot) && canonical != jobsRoot && !isWithin(canonical, root: cwdPath) {
-                return "Argument path escapes current job workspace into another job directory"
+            if inJobDir && isWithin(canonical, root: jobsRoot) && !isWithin(canonical, root: cwdPath) {
+                return "Argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(canonical, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
                 usesSharedMutable = true
@@ -883,8 +890,8 @@ final class CIWorker: ObservableObject {
                 (!isWithin(resolved, root: ciRoot) && !isWithin(resolved, root: macAppsRoot)) {
                 return "Relative argument path escapes Documents/CI or Documents/Mac Apps"
             }
-            if inJobDir && isWithin(resolved, root: jobsRoot) && resolved != jobsRoot && !isWithin(resolved, root: cwdPath) {
-                return "Relative argument path escapes current job workspace into another job directory"
+            if inJobDir && isWithin(resolved, root: jobsRoot) && !isWithin(resolved, root: cwdPath) {
+                return "Relative argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
                 usesSharedMutable = true
@@ -1241,6 +1248,7 @@ final class CIWorker: ObservableObject {
             let job = QueuedJob(
                 conn: conn,
                 connID: connID,
+                cancelFlag: cancelFlag,
                 generation: generation,
                 enqueueUptimeNs: enqueueUptimeNs,
                 reqQueueTimeout: reqQueueTimeout,
@@ -1258,299 +1266,328 @@ final class CIWorker: ObservableObject {
             queuedJobs += 1
             queuedPayloadBytes += jobPayloadBytes
             queuedJobList[connID] = job
+            pendingQueue.append(job)
 
             let expiryTimer = DispatchSource.makeTimerSource(queue: self.queue)
             expiryTimer.schedule(deadline: .now() + .seconds(reqQueueTimeout))
-            expiryTimer.setEventHandler { [weak self] in
-                self?.cancelQueuedJobLocked(job, expired: true)
+            expiryTimer.setEventHandler { [weak self, weak job] in
+                guard let self, let job else { return }
+                self.cancelQueuedJobLocked(job, expired: true)
             }
             job.expiryTimer = expiryTimer
             expiryTimer.resume()
             watchQueuedDisconnect(conn, job: job)
 
-            execQueue.async { [weak self] in
-                guard let self else { conn.cancel(); return }
-                var startRun = false
-                var rejectStatus = 0
-                var rejectBody: [String: Any]? = nil
-                var runArgs: [String] = []
-                var runEnv: [String: String] = [:]
-                var runStdinData: Data? = nil
-
-                // Enforce outbound response memory backpressure before starting execution so slow USB clients
-                // cannot accumulate unbounded responses past the 16 MiB outbound budget.
-                while true {
-                    var waitSeconds: TimeInterval = 0
-                    self.outboundCond.lock()
-                    let beforeGen = self.outboundSignalGen
-                    self.outboundCond.unlock()
-                    self.queue.sync {
-                        guard job.phase == .queued else { return }
-                        let nowNs = DispatchTime.now().uptimeNanoseconds
-                        let waitedNs = nowNs >= job.enqueueUptimeNs ? (nowNs - job.enqueueUptimeNs) : 0
-                        let timeoutNs = UInt64(job.reqQueueTimeout) * 1_000_000_000
-
-                        if !cancelFlag.cancelled &&
-                           waitedNs <= timeoutNs &&
-                           (job.reqMutableEpoch == nil || job.reqMutableEpoch == self.mutableEpoch) &&
-                           self.runGeneration == job.generation && self.shouldRun &&
-                           henge_tl_ci_wedged() == 0 &&
-                           self.totalOutboundBytes + Self.maxSerializedResponseBytes > Self.maxOutboundJobBytes {
-                            let remNs = timeoutNs > waitedNs ? (timeoutNs - waitedNs) : 1_000_000
-                            waitSeconds = min(0.5, max(0.01, Double(remNs) / 1_000_000_000.0))
-                            return
-                        }
-
-                        job.expiryTimer?.cancel()
-                        job.expiryTimer = nil
-                        self.queuedJobList.removeValue(forKey: job.connID)
-                        self.queuedJobs = max(0, self.queuedJobs - 1)
-
-                        if cancelFlag.cancelled {
-                            job.phase = .finished
-                            self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                            job.clearPayload()
-                            self.activeConnections.removeValue(forKey: job.connID)
-                            job.conn.cancel()
-                            if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                                let cwdToClean = job.cwdPath
-                                DispatchQueue.global(qos: .utility).async {
-                                    try? FileManager.default.removeItem(atPath: cwdToClean)
-                                }
-                            }
-                        } else if waitedNs > timeoutNs {
-                            job.phase = .finished
-                            self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                            job.clearPayload()
-                            if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                                let cwdToClean = job.cwdPath
-                                DispatchQueue.global(qos: .utility).async {
-                                    try? FileManager.default.removeItem(atPath: cwdToClean)
-                                }
-                            }
-                            rejectStatus = 504
-                            rejectBody = [
-                                "ok": false,
-                                "pre_dispatch": true,
-                                "queue_timed_out": true,
-                                "wedged": false,
-                                "error": "Job expired in queue after \(Int(waitedNs / 1_000_000_000))s before execution"
-                            ]
-                        } else if let reqEpoch = job.reqMutableEpoch, reqEpoch != self.mutableEpoch {
-                            job.phase = .finished
-                            self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                            job.clearPayload()
-                            rejectStatus = 409
-                            rejectBody = [
-                                "ok": false,
-                                "pre_dispatch": true,
-                                "stale_epoch": true,
-                                "error": "Stale mutable_epoch before job start"
-                            ]
-                        } else if self.runGeneration != job.generation || !self.shouldRun {
-                            job.phase = .finished
-                            self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                            job.clearPayload()
-                            rejectStatus = 503
-                            rejectBody = [
-                                "ok": false,
-                                "pre_dispatch": true,
-                                "error": "CI worker stopped before job started"
-                            ]
-                        } else if henge_tl_ci_wedged() != 0 {
-                            job.phase = .finished
-                            self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                            job.clearPayload()
-                            rejectStatus = 503
-                            rejectBody = [
-                                "ok": false,
-                                "wedged": true,
-                                "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"
-                            ]
-                        } else {
-                            job.phase = .running
-                            self.activeJobs += 1
-                            runArgs = job.extraArgs
-                            runEnv = job.envMap
-                            runStdinData = job.stdinData
-                            job.clearPayload()
-                            startRun = true
-                        }
-                    }
-                    if waitSeconds > 0 {
-                        self.outboundCond.lock()
-                        if self.outboundSignalGen == beforeGen {
-                            _ = self.outboundCond.wait(until: Date(timeIntervalSinceNow: waitSeconds))
-                        }
-                        self.outboundCond.unlock()
-                        continue
-                    }
-                    break
+            if !execDraining {
+                execDraining = true
+                execQueue.async { [weak self] in
+                    self?.drainExecQueue()
                 }
-                if let rejectBody {
-                    self.sendJSON(rejectStatus, rejectBody, on: job.conn, connID: job.connID)
-                    return
-                }
-                guard startRun else { return }
-                defer {
-                    if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                        try? FileManager.default.removeItem(atPath: job.cwdPath)
-                    }
-                    self.queue.sync {
-                        job.phase = .finished
-                        self.activeJobs = max(0, self.activeJobs - 1)
-                        self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    }
-                }
-                do {
-                    try FileManager.default.createDirectory(atPath: job.cwdPath, withIntermediateDirectories: true)
-                } catch {
-                    self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to create cwd: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
-                    return
-                }
-
-                let runID = UUID().uuidString
-                var tempInURL: URL? = nil
-                var finalInPath = job.resolvedStdinPath
-                if finalInPath.isEmpty, let runStdinData {
-                    let inURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-in-\(runID).bin")
-                    do {
-                        try runStdinData.write(to: inURL)
-                    } catch {
-                        self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to write stdin temp file: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
-                        return
-                    }
-                    tempInURL = inURL
-                    finalInPath = inURL.path
-                }
-                var timedOut = false
-                defer {
-                    if !timedOut, let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
-                }
-
-                let argvStrings = [job.binPath] + runArgs
-                let envStrings = runEnv.map { "\($0.key)=\($0.value)" }
-                let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
-                let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
-                defer {
-                    if !timedOut {
-                        for p in cArgv { free(p) }
-                        for p in cEnvp { free(p) }
-                    }
-                }
-                if cArgv.contains(where: { $0 == nil }) || cEnvp.contains(where: { $0 == nil }) {
-                    self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory duplicating guest argv/envp"], on: job.conn, connID: job.connID)
-                    return
-                }
-
-                var stdoutBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
-                var stderrBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
-                var capture = HengeCiCapture()
-                var errBuf = [CChar](repeating: 0, count: 512)
-                let t0 = CFAbsoluteTimeGetCurrent()
-                let rc: Int32 = stdoutBuf.withUnsafeMutableBufferPointer { outPtr in
-                    stderrBuf.withUnsafeMutableBufferPointer { errOutPtr in
-                        capture.stdout_buf = outPtr.baseAddress
-                        capture.stdout_cap = Self.maxOutputBytes
-                        capture.stderr_buf = errOutPtr.baseAddress
-                        capture.stderr_cap = Self.maxOutputBytes
-                        return cArgv.withUnsafeBufferPointer { ab in
-                            cEnvp.withUnsafeBufferPointer { eb in
-                                let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
-                                let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
-                                return henge_tl_run_ci(
-                                    job.binPath,
-                                    Int32(argvStrings.count), avPtr,
-                                    Int32(envStrings.count), evPtr,
-                                    job.cwdPath,
-                                    finalInPath.isEmpty ? nil : finalInPath,
-                                    job.reqTimeout,
-                                    &capture,
-                                    &errBuf, errBuf.count
-                                )
-                            }
-                        }
-                    }
-                }
-                if rc == -2 { timedOut = true }
-                let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                let stdoutText = String(decoding: stdoutBuf.prefix(capture.stdout_captured), as: UTF8.self)
-                let stderrText = String(decoding: stderrBuf.prefix(capture.stderr_captured), as: UTF8.self)
-                let errText = String(cString: errBuf)
-                let missingCalled = withUnsafePointer(to: &capture.missing_called) {
-                    $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
-                }
-                let jitUsed = Int(henge_tl_ci_jit_used())
-                let jitTotal = Int(henge_tl_ci_jit_total())
-                let jitRemaining = max(0, jitTotal - jitUsed)
-                let wedged = henge_tl_ci_wedged() != 0
-                let arenaExhausted = (rc == -3)
-                if arenaExhausted {
-                    self.sendJSON(503, [
-                        "ok": false,
-                        "pre_dispatch": true,
-                        "arena_exhausted": true,
-                        "wedged": wedged,
-                        "error": errText,
-                        "jobs_run": Int(henge_tl_ci_jobs_run()),
-                        "jit_used_bytes": jitUsed,
-                        "jit_total_bytes": jitTotal,
-                        "jit_remaining_bytes": jitRemaining,
-                        "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
-                    ], on: job.conn, connID: job.connID)
-                    return
-                }
-                let status = (rc == -2) ? 504 : 200
-                var outText = stdoutText
-                var errOutText = stderrText
-                var outTrunc = capture.stdout_total > capture.stdout_captured
-                var errTrunc = capture.stderr_total > capture.stderr_captured
-
-                func makeResultPayload(_ o: String, _ e: String, _ ot: Bool, _ et: Bool) -> [String: Any] {
-                    [
-                        "ok": rc >= 0 && errText.isEmpty && missingCalled.isEmpty,
-                        "exit_code": Int(rc),
-                        "duration_ms": (elapsedMs * 100.0).rounded() / 100.0,
-                        "stdout": o,
-                        "stderr": e,
-                        "stdout_bytes": Int(capture.stdout_total),
-                        "stderr_bytes": Int(capture.stderr_total),
-                        "stdout_truncated": ot,
-                        "stderr_truncated": et,
-                        "truncated": ot || et,
-                        "snapshot_reset": capture.snapshot_reset != 0,
-                        "missing_symbols_bound": Int(capture.missing_bound),
-                        "missing_symbol_called": missingCalled,
-                        "wedged": wedged,
-                        "arena_exhausted": false,
-                        "error": errText,
-                        "jobs_run": Int(henge_tl_ci_jobs_run()),
-                        "jit_used_bytes": jitUsed,
-                        "jit_total_bytes": jitTotal,
-                        "jit_remaining_bytes": jitRemaining,
-                        "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
-                    ]
-                }
-
-                // Cap worst-case serialized JSON response strictly within maxSerializedResponseBytes (e.g. 6x escaping of NULs)
-                // and pass the serialized Data directly to sendRawJSON without re-encoding.
-                var resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
-                var bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
-                while bodyData.count > Self.maxSerializedResponseBytes && (!outText.isEmpty || !errOutText.isEmpty) {
-                    if outText.count >= errOutText.count && !outText.isEmpty {
-                        outText = String(outText.prefix(outText.count / 2))
-                        outTrunc = true
-                    } else if !errOutText.isEmpty {
-                        errOutText = String(errOutText.prefix(errOutText.count / 2))
-                        errTrunc = true
-                    }
-                    resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
-                    bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
-                }
-                self.sendRawJSON(status, body: bodyData, on: job.conn, connID: job.connID)
             }
             return
         }
         sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "Unknown endpoint"], on: conn, connID: connID)
+    }
+
+    /// Single FIFO drainer on `execQueue` pulling from `pendingQueue` so cancelled/expired jobs release
+    /// closures, connections, and path strings immediately without piling up behind a long-running command.
+    private func drainExecQueue() {
+        while true {
+            var nextJob: QueuedJob? = nil
+            var rejectStatus = 0
+            var rejectBody: [String: Any]? = nil
+            var runArgs: [String] = []
+            var runEnv: [String: String] = [:]
+            var runStdinData: Data? = nil
+            var waitSeconds: TimeInterval = 0
+            var shouldExit = false
+
+            self.outboundCond.lock()
+            let beforeGen = self.outboundSignalGen
+            self.outboundCond.unlock()
+
+            self.queue.sync {
+                guard let job = self.pendingQueue.first else {
+                    self.execDraining = false
+                    shouldExit = true
+                    return
+                }
+                guard job.phase == .queued else {
+                    self.pendingQueue.removeFirst()
+                    return
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let waitedNs = nowNs >= job.enqueueUptimeNs ? (nowNs - job.enqueueUptimeNs) : 0
+                let timeoutNs = UInt64(job.reqQueueTimeout) * 1_000_000_000
+
+                if !job.cancelFlag.cancelled &&
+                   waitedNs <= timeoutNs &&
+                   (job.reqMutableEpoch == nil || job.reqMutableEpoch == self.mutableEpoch) &&
+                   self.runGeneration == job.generation && self.shouldRun &&
+                   henge_tl_ci_wedged() == 0 &&
+                   self.totalOutboundBytes + Self.maxSerializedResponseBytes > Self.maxOutboundJobBytes {
+                    let remNs = timeoutNs > waitedNs ? (timeoutNs - waitedNs) : 1_000_000
+                    waitSeconds = min(0.5, max(0.01, Double(remNs) / 1_000_000_000.0))
+                    return
+                }
+
+                self.pendingQueue.removeFirst()
+                job.expiryTimer?.cancel()
+                job.expiryTimer = nil
+                self.queuedJobList.removeValue(forKey: job.connID)
+                self.queuedJobs = max(0, self.queuedJobs - 1)
+
+                if job.cancelFlag.cancelled {
+                    job.phase = .finished
+                    self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                    job.clearPayload()
+                    self.activeConnections.removeValue(forKey: job.connID)
+                    job.conn.cancel()
+                    if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                        let cwdToClean = job.cwdPath
+                        DispatchQueue.global(qos: .utility).async {
+                            try? FileManager.default.removeItem(atPath: cwdToClean)
+                        }
+                    }
+                } else if waitedNs > timeoutNs {
+                    job.phase = .finished
+                    self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                    job.clearPayload()
+                    if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                        let cwdToClean = job.cwdPath
+                        DispatchQueue.global(qos: .utility).async {
+                            try? FileManager.default.removeItem(atPath: cwdToClean)
+                        }
+                    }
+                    rejectStatus = 504
+                    rejectBody = [
+                        "ok": false,
+                        "pre_dispatch": true,
+                        "queue_timed_out": true,
+                        "wedged": false,
+                        "error": "Job expired in queue after \(Int(waitedNs / 1_000_000_000))s before execution"
+                    ]
+                    nextJob = job
+                } else if let reqEpoch = job.reqMutableEpoch, reqEpoch != self.mutableEpoch {
+                    job.phase = .finished
+                    self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                    job.clearPayload()
+                    rejectStatus = 409
+                    rejectBody = [
+                        "ok": false,
+                        "pre_dispatch": true,
+                        "stale_epoch": true,
+                        "error": "Stale mutable_epoch before job start"
+                    ]
+                    nextJob = job
+                } else if self.runGeneration != job.generation || !self.shouldRun {
+                    job.phase = .finished
+                    self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                    job.clearPayload()
+                    rejectStatus = 503
+                    rejectBody = [
+                        "ok": false,
+                        "pre_dispatch": true,
+                        "error": "CI worker stopped before job started"
+                    ]
+                    nextJob = job
+                } else if henge_tl_ci_wedged() != 0 {
+                    job.phase = .finished
+                    self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                    job.clearPayload()
+                    rejectStatus = 503
+                    rejectBody = [
+                        "ok": false,
+                        "wedged": true,
+                        "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"
+                    ]
+                    nextJob = job
+                } else {
+                    job.phase = .running
+                    self.activeJobs += 1
+                    runArgs = job.extraArgs
+                    runEnv = job.envMap
+                    runStdinData = job.stdinData
+                    job.clearPayload()
+                    nextJob = job
+                }
+            }
+
+            if shouldExit { return }
+            if waitSeconds > 0 {
+                self.outboundCond.lock()
+                if self.outboundSignalGen == beforeGen {
+                    _ = self.outboundCond.wait(until: Date(timeIntervalSinceNow: waitSeconds))
+                }
+                self.outboundCond.unlock()
+                continue
+            }
+            if let rejectBody, let job = nextJob {
+                self.sendJSON(rejectStatus, rejectBody, on: job.conn, connID: job.connID)
+                continue
+            }
+            if let job = nextJob {
+                self.executeRunningJob(job, runArgs: runArgs, runEnv: runEnv, runStdinData: runStdinData)
+            }
+        }
+    }
+
+    private func executeRunningJob(_ job: QueuedJob, runArgs: [String], runEnv: [String: String], runStdinData: Data?) {
+        defer {
+            if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
+                try? FileManager.default.removeItem(atPath: job.cwdPath)
+            }
+            self.queue.sync {
+                job.phase = .finished
+                self.activeJobs = max(0, self.activeJobs - 1)
+                self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: job.cwdPath, withIntermediateDirectories: true)
+        } catch {
+            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to create cwd: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
+            return
+        }
+
+        let runID = UUID().uuidString
+        var tempInURL: URL? = nil
+        var finalInPath = job.resolvedStdinPath
+        if finalInPath.isEmpty, let runStdinData {
+            let inURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-in-\(runID).bin")
+            do {
+                try runStdinData.write(to: inURL)
+            } catch {
+                self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to write stdin temp file: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
+                return
+            }
+            tempInURL = inURL
+            finalInPath = inURL.path
+        }
+        var timedOut = false
+        defer {
+            if !timedOut, let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
+        }
+
+        let argvStrings = [job.binPath] + runArgs
+        let envStrings = runEnv.map { "\($0.key)=\($0.value)" }
+        let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+        let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
+        defer {
+            if !timedOut {
+                for p in cArgv { free(p) }
+                for p in cEnvp { free(p) }
+            }
+        }
+        if cArgv.contains(where: { $0 == nil }) || cEnvp.contains(where: { $0 == nil }) {
+            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory duplicating guest argv/envp"], on: job.conn, connID: job.connID)
+            return
+        }
+
+        var stdoutBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
+        var stderrBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
+        var capture = HengeCiCapture()
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let rc: Int32 = stdoutBuf.withUnsafeMutableBufferPointer { outPtr in
+            stderrBuf.withUnsafeMutableBufferPointer { errOutPtr in
+                capture.stdout_buf = outPtr.baseAddress
+                capture.stdout_cap = Self.maxOutputBytes
+                capture.stderr_buf = errOutPtr.baseAddress
+                capture.stderr_cap = Self.maxOutputBytes
+                return cArgv.withUnsafeBufferPointer { ab in
+                    cEnvp.withUnsafeBufferPointer { eb in
+                        let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
+                        let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
+                        return henge_tl_run_ci(
+                            job.binPath,
+                            Int32(argvStrings.count), avPtr,
+                            Int32(envStrings.count), evPtr,
+                            job.cwdPath,
+                            finalInPath.isEmpty ? nil : finalInPath,
+                            job.reqTimeout,
+                            &capture,
+                            &errBuf, errBuf.count
+                        )
+                    }
+                }
+            }
+        }
+        if rc == -2 { timedOut = true }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let stdoutText = String(decoding: stdoutBuf.prefix(capture.stdout_captured), as: UTF8.self)
+        let stderrText = String(decoding: stderrBuf.prefix(capture.stderr_captured), as: UTF8.self)
+        let errText = String(cString: errBuf)
+        let missingCalled = withUnsafePointer(to: &capture.missing_called) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+        }
+        let jitUsed = Int(henge_tl_ci_jit_used())
+        let jitTotal = Int(henge_tl_ci_jit_total())
+        let jitRemaining = max(0, jitTotal - jitUsed)
+        let wedged = henge_tl_ci_wedged() != 0
+        let arenaExhausted = (rc == -3)
+        if arenaExhausted {
+            self.sendJSON(503, [
+                "ok": false,
+                "pre_dispatch": true,
+                "arena_exhausted": true,
+                "wedged": wedged,
+                "error": errText,
+                "jobs_run": Int(henge_tl_ci_jobs_run()),
+                "jit_used_bytes": jitUsed,
+                "jit_total_bytes": jitTotal,
+                "jit_remaining_bytes": jitRemaining,
+                "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
+            ], on: job.conn, connID: job.connID)
+            return
+        }
+        let status = (rc == -2) ? 504 : 200
+        var outText = stdoutText
+        var errOutText = stderrText
+        var outTrunc = capture.stdout_total > capture.stdout_captured
+        var errTrunc = capture.stderr_total > capture.stderr_captured
+
+        func makeResultPayload(_ o: String, _ e: String, _ ot: Bool, _ et: Bool) -> [String: Any] {
+            [
+                "ok": rc >= 0 && errText.isEmpty && missingCalled.isEmpty,
+                "exit_code": Int(rc),
+                "duration_ms": (elapsedMs * 100.0).rounded() / 100.0,
+                "stdout": o,
+                "stderr": e,
+                "stdout_bytes": Int(capture.stdout_total),
+                "stderr_bytes": Int(capture.stderr_total),
+                "stdout_truncated": ot,
+                "stderr_truncated": et,
+                "truncated": ot || et,
+                "snapshot_reset": capture.snapshot_reset != 0,
+                "missing_symbols_bound": Int(capture.missing_bound),
+                "missing_symbol_called": missingCalled,
+                "wedged": wedged,
+                "arena_exhausted": false,
+                "error": errText,
+                "jobs_run": Int(henge_tl_ci_jobs_run()),
+                "jit_used_bytes": jitUsed,
+                "jit_total_bytes": jitTotal,
+                "jit_remaining_bytes": jitRemaining,
+                "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
+            ]
+        }
+
+        // Cap worst-case serialized JSON response strictly within maxSerializedResponseBytes (e.g. 6x escaping of NULs)
+        // and pass the serialized Data directly to sendRawJSON without re-encoding.
+        var resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
+        var bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
+        while bodyData.count > Self.maxSerializedResponseBytes && (!outText.isEmpty || !errOutText.isEmpty) {
+            if outText.count >= errOutText.count && !outText.isEmpty {
+                outText = String(outText.prefix(outText.count / 2))
+                outTrunc = true
+            } else if !errOutText.isEmpty {
+                errOutText = String(errOutText.prefix(errOutText.count / 2))
+                errTrunc = true
+            }
+            resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
+            bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
+        }
+        self.sendRawJSON(status, body: bodyData, on: job.conn, connID: job.connID)
     }
 }
