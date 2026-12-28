@@ -69,6 +69,7 @@ final class CIWorker: ObservableObject {
         let payloadBytes: Int
         let binPath: String
         let cwdPath: String
+        let ownedJobDir: String?
         let canCleanupCwd: Bool
         let resolvedStdinPath: String
         let reqTimeout: Int32
@@ -87,6 +88,7 @@ final class CIWorker: ObservableObject {
             payloadBytes: Int,
             binPath: String,
             cwdPath: String,
+            ownedJobDir: String?,
             canCleanupCwd: Bool,
             resolvedStdinPath: String,
             reqTimeout: Int32,
@@ -104,6 +106,7 @@ final class CIWorker: ObservableObject {
             self.payloadBytes = payloadBytes
             self.binPath = binPath
             self.cwdPath = cwdPath
+            self.ownedJobDir = ownedJobDir
             self.canCleanupCwd = canCleanupCwd
             self.resolvedStdinPath = resolvedStdinPath
             self.reqTimeout = reqTimeout
@@ -127,6 +130,7 @@ final class CIWorker: ObservableObject {
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var queuedJobList: [ObjectIdentifier: QueuedJob] = [:]
     private var pendingQueue: [QueuedJob] = []
+    private var activeJobWorkspaces: Set<String> = []
     private var execDraining = false
     private var activeSendFinishers: [ObjectIdentifier: () -> Void] = [:]
     private let outboundCond = NSCondition()
@@ -371,12 +375,7 @@ final class CIWorker: ObservableObject {
             self.queuedJobs = max(0, self.queuedJobs - 1)
             self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
             job.clearPayload()
-            if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                let cwdToClean = job.cwdPath
-                DispatchQueue.global(qos: .utility).async {
-                    try? FileManager.default.removeItem(atPath: cwdToClean)
-                }
-            }
+            self.releaseOwnedWorkspaceLocked(job)
         }
         let sendFinishers = Array(self.activeSendFinishers.values)
         self.activeSendFinishers.removeAll()
@@ -458,6 +457,20 @@ final class CIWorker: ObservableObject {
         return constantTimeEquals(provided, authToken)
     }
 
+    private func releaseOwnedWorkspaceLocked(_ job: QueuedJob) {
+        guard let dir = job.ownedJobDir else { return }
+        if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                try? FileManager.default.removeItem(atPath: dir)
+                self?.queue.async {
+                    self?.activeJobWorkspaces.remove(dir)
+                }
+            }
+        } else {
+            self.activeJobWorkspaces.remove(dir)
+        }
+    }
+
     private func cancelQueuedJobLocked(_ job: QueuedJob, expired: Bool) {
         guard job.phase == .queued else { return }
         job.phase = .finished
@@ -469,12 +482,7 @@ final class CIWorker: ObservableObject {
         self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
         job.clearPayload()
         self.signalOutboundWaiters()
-        if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-            let cwdToClean = job.cwdPath
-            DispatchQueue.global(qos: .utility).async {
-                try? FileManager.default.removeItem(atPath: cwdToClean)
-            }
-        }
+        self.releaseOwnedWorkspaceLocked(job)
         if expired {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let waitedSec = Int(nowNs >= job.enqueueUptimeNs ? (nowNs - job.enqueueUptimeNs) / 1_000_000_000 : 0)
@@ -843,9 +851,25 @@ final class CIWorker: ObservableObject {
         return out
     }
 
+    private func jobWorkspaceRoot(_ canonical: String, jobsRoot: String) -> String? {
+        guard isWithin(canonical, root: jobsRoot), canonical != jobsRoot else { return nil }
+        let rel = String(canonical.dropFirst(jobsRoot.count + 1))
+        guard let first = rel.split(separator: "/", maxSplits: 1).first, !first.isEmpty else { return nil }
+        return jobsRoot + "/" + String(first)
+    }
+
+    private func violatesJobsContainment(_ canonical: String, ownJobDir: String?, jobsRoot: String) -> Bool {
+        guard isWithin(canonical, root: jobsRoot) else { return false }
+        if let ownJobDir, isWithin(canonical, root: ownJobDir) {
+            return false
+        }
+        return true
+    }
+
     private func inspectArgCandidate(
         _ cand: String,
         cwdPath: String,
+        ownJobDir: String?,
         ciRoot: String,
         immutableRoot: String,
         jobsRoot: String,
@@ -856,12 +880,11 @@ final class CIWorker: ObservableObject {
         if cand.contains("\0") {
             return "Argument contains NUL byte"
         }
-        let inJobDir = isWithin(cwdPath, root: jobsRoot) && cwdPath != jobsRoot
         if cand == "/Documents" || cand.hasPrefix("/Documents/") {
             guard let resolved = resolveContainedPath(cand, allowedRoots: [ciRoot, macAppsRoot]) else {
                 return "Argument path escapes Documents/CI or Documents/Mac Apps"
             }
-            if inJobDir && isWithin(resolved, root: jobsRoot) && !isWithin(resolved, root: cwdPath) {
+            if violatesJobsContainment(resolved, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                 return "Argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
@@ -874,7 +897,7 @@ final class CIWorker: ObservableObject {
             if isWithin(canonical, root: supportCanonical) {
                 return "Argument path escapes into protected CIWorker state"
             }
-            if inJobDir && isWithin(canonical, root: jobsRoot) && !isWithin(canonical, root: cwdPath) {
+            if violatesJobsContainment(canonical, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                 return "Argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(canonical, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
@@ -890,7 +913,7 @@ final class CIWorker: ObservableObject {
                 (!isWithin(resolved, root: ciRoot) && !isWithin(resolved, root: macAppsRoot)) {
                 return "Relative argument path escapes Documents/CI or Documents/Mac Apps"
             }
-            if inJobDir && isWithin(resolved, root: jobsRoot) && !isWithin(resolved, root: cwdPath) {
+            if violatesJobsContainment(resolved, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                 return "Relative argument path escapes current job workspace into jobs root or another job directory"
             }
             if isSharedMutableCIPath(resolved, ciRoot: ciRoot, immutableRoot: immutableRoot, jobsRoot: jobsRoot) {
@@ -1048,16 +1071,33 @@ final class CIWorker: ObservableObject {
                 sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to resolve sandbox roots"], on: conn, connID: connID)
                 return
             }
-            guard let binPath = resolveContainedPath(rawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
-                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
-                return
-            }
-
             let explicitCwd = json["cwd"] as? String
             let defaultIsolatedCwd = "/Documents/CI/jobs/\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
             let rawCwd = (explicitCwd?.isEmpty == false) ? explicitCwd! : defaultIsolatedCwd
             guard let cwdPath = resolveContainedPath(rawCwd, allowedRoots: [ciRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Working directory must reside inside Documents/CI"], on: conn, connID: connID)
+                return
+            }
+            if cwdPath == jobsRoot {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Working directory cannot be the shared Documents/CI/jobs root"], on: conn, connID: connID)
+                return
+            }
+            let ownJobDir = jobWorkspaceRoot(cwdPath, jobsRoot: jobsRoot)
+            if let ownJobDir, self.activeJobWorkspaces.contains(ownJobDir) {
+                sendJSON(409, [
+                    "ok": false,
+                    "pre_dispatch": true,
+                    "workspace_conflict": true,
+                    "error": "Job workspace is already owned by another active or queued request"
+                ], on: conn, connID: connID)
+                return
+            }
+            guard let binPath = resolveContainedPath(rawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
+                return
+            }
+            if violatesJobsContainment(binPath, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
                 return
             }
 
@@ -1083,6 +1123,7 @@ final class CIWorker: ObservableObject {
                     if let errMsg = inspectArgCandidate(
                         cand,
                         cwdPath: cwdPath,
+                        ownJobDir: ownJobDir,
                         ciRoot: ciRoot,
                         immutableRoot: immutableRoot,
                         jobsRoot: jobsRoot,
@@ -1140,6 +1181,10 @@ final class CIWorker: ObservableObject {
                     sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path must reside inside Documents/CI"], on: conn, connID: connID)
                     return
                 }
+                if violatesJobsContainment(safeIn, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
+                    sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
+                    return
+                }
                 resolvedStdinPath = safeIn
             }
             let stdinData: Data?
@@ -1172,6 +1217,7 @@ final class CIWorker: ObservableObject {
                     if let errMsg = inspectArgCandidate(
                         cand,
                         cwdPath: cwdPath,
+                        ownJobDir: ownJobDir,
                         ciRoot: ciRoot,
                         immutableRoot: immutableRoot,
                         jobsRoot: jobsRoot,
@@ -1235,11 +1281,6 @@ final class CIWorker: ObservableObject {
             }
 
             if cancelFlag.cancelled || self.runGeneration != generation || !self.shouldRun {
-                if canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                    DispatchQueue.global(qos: .utility).async {
-                        try? FileManager.default.removeItem(atPath: cwdPath)
-                    }
-                }
                 self.activeConnections.removeValue(forKey: connID)
                 conn.cancel()
                 return
@@ -1256,6 +1297,7 @@ final class CIWorker: ObservableObject {
                 payloadBytes: jobPayloadBytes,
                 binPath: binPath,
                 cwdPath: cwdPath,
+                ownedJobDir: ownJobDir,
                 canCleanupCwd: canCleanupCwd,
                 resolvedStdinPath: resolvedStdinPath,
                 reqTimeout: reqTimeout,
@@ -1263,6 +1305,9 @@ final class CIWorker: ObservableObject {
                 envMap: envMap,
                 stdinData: stdinData
             )
+            if let ownJobDir {
+                activeJobWorkspaces.insert(ownJobDir)
+            }
             queuedJobs += 1
             queuedPayloadBytes += jobPayloadBytes
             queuedJobList[connID] = job
@@ -1343,22 +1388,12 @@ final class CIWorker: ObservableObject {
                     job.clearPayload()
                     self.activeConnections.removeValue(forKey: job.connID)
                     job.conn.cancel()
-                    if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                        let cwdToClean = job.cwdPath
-                        DispatchQueue.global(qos: .utility).async {
-                            try? FileManager.default.removeItem(atPath: cwdToClean)
-                        }
-                    }
+                    self.releaseOwnedWorkspaceLocked(job)
                 } else if waitedNs > timeoutNs {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                     job.clearPayload()
-                    if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                        let cwdToClean = job.cwdPath
-                        DispatchQueue.global(qos: .utility).async {
-                            try? FileManager.default.removeItem(atPath: cwdToClean)
-                        }
-                    }
+                    self.releaseOwnedWorkspaceLocked(job)
                     rejectStatus = 504
                     rejectBody = [
                         "ok": false,
@@ -1372,6 +1407,7 @@ final class CIWorker: ObservableObject {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                     job.clearPayload()
+                    self.releaseOwnedWorkspaceLocked(job)
                     rejectStatus = 409
                     rejectBody = [
                         "ok": false,
@@ -1384,6 +1420,7 @@ final class CIWorker: ObservableObject {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                     job.clearPayload()
+                    self.releaseOwnedWorkspaceLocked(job)
                     rejectStatus = 503
                     rejectBody = [
                         "ok": false,
@@ -1395,6 +1432,7 @@ final class CIWorker: ObservableObject {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                     job.clearPayload()
+                    self.releaseOwnedWorkspaceLocked(job)
                     rejectStatus = 503
                     rejectBody = [
                         "ok": false,
@@ -1435,12 +1473,15 @@ final class CIWorker: ObservableObject {
     private func executeRunningJob(_ job: QueuedJob, runArgs: [String], runEnv: [String: String], runStdinData: Data?) {
         defer {
             if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                try? FileManager.default.removeItem(atPath: job.cwdPath)
+                try? FileManager.default.removeItem(atPath: job.ownedJobDir ?? job.cwdPath)
             }
             self.queue.sync {
                 job.phase = .finished
                 self.activeJobs = max(0, self.activeJobs - 1)
                 self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
+                if let dir = job.ownedJobDir {
+                    self.activeJobWorkspaces.remove(dir)
+                }
             }
         }
         do {

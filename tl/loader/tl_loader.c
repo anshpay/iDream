@@ -69,6 +69,7 @@ struct TlImage {
     uint64_t entryoff;
     int has_main;
     int linked;
+    int in_registry;
     int init_state; /* 0 = uninitialized, 1 = initializing, 2 = initialized, 3 = interrupted/failed */
     pthread_t init_thread;
     pthread_key_t tlv_key;
@@ -3147,6 +3148,7 @@ static int image_is_referenced(TlImage *target) {
 
 static void unlink_image_reg_locked(TlImage *old) {
     if (!old) return;
+    old->in_registry = 0;
     if (g_main == old) g_main = NULL;
     if (old->ns >= 0 && old->ns < TL_MAX_NS && g_ns_main[old->ns] == old) g_ns_main[old->ns] = NULL;
     TlImage **pp = &g_images;
@@ -3264,7 +3266,7 @@ static int image_file_matches(const TlImage *im) {
 }
 
 static int image_entry_fresh(const TlImage *im, const TlImage *expected_main, uint64_t expected_run_gen) {
-    if (!im || !im->linked) return 0;
+    if (!im || !im->linked || !im->in_registry) return 0;
     if (g_host && g_host->require_snapshot && !im->has_clean_snap) return 0;
     if (!image_file_matches(im)) return 0;
     uint64_t expected_main_id = expected_main ? expected_main->image_id : 0;
@@ -3424,6 +3426,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
         if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
         if (im->ns == 0) g_main = im;
     }
+    im->in_registry = 1;
     im->next = g_images;
     g_images = im;
     g_order[g_norder] = im;

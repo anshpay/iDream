@@ -214,8 +214,9 @@ static _Atomic uint64_t g_ci_keys_reclaimed = 0;
 static pthread_t g_ci_main_guest_tid;
 static _Atomic int g_ci_main_guest_active = 0;
 
-/* Per-job isolated atexit / __cxa_atexit / at_quick_exit / atexit_b tables so guest exit hooks
-   run in LIFO order on guest exit and never leak into host libc's process-wide exit list. */
+/* Per-job isolated atexit / __cxa_atexit / at_quick_exit tables so guest exit hooks
+   run in LIFO order on the supervised main guest thread and never leak into host libc.
+   (atexit_b is blocked in ci_host_lacks so block dispose_helpers can never run post-quiescence.) */
 #define CI_MAX_ATEXIT 4096
 
 typedef struct CiAtexitEntry {
@@ -223,22 +224,9 @@ typedef struct CiAtexitEntry {
     void (*cxa_fn)(void *);
     void *arg;
     void *dso;
-    void *block;
-    int kind; /* 0 = plain, 1 = cxa, 2 = block */
+    int kind; /* 0 = plain, 1 = cxa */
     int ran;
 } CiAtexitEntry;
-
-typedef struct CiBlockLayout {
-    void *isa;
-    int flags;
-    int reserved;
-    void (*invoke)(void *);
-} CiBlockLayout;
-
-#ifdef __APPLE__
-extern void *_Block_copy(const void *aBlock);
-extern void _Block_release(const void *aBlock);
-#endif
 
 static pthread_mutex_t g_ci_atexit_mu = PTHREAD_MUTEX_INITIALIZER;
 static CiAtexitEntry *g_ci_atexit = NULL;
@@ -292,23 +280,6 @@ static int guest_cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
     return ci_atexit_push(e);
 }
 
-#ifdef __APPLE__
-static int guest_atexit_b(void *blk) {
-    if (!blk) return 0;
-    if (!atomic_load(&g_ci_job_active)) return 0;
-    void *copied = _Block_copy(blk);
-    if (!copied) { errno = ENOMEM; return -1; }
-    CiAtexitEntry e = {0};
-    e.block = copied;
-    e.kind = 2;
-    if (ci_atexit_push(e) != 0) {
-        _Block_release(copied);
-        return -1;
-    }
-    return 0;
-}
-#endif
-
 static void guest_cxa_finalize(void *dso) {
     if (!atomic_load(&g_ci_job_active)) return;
     for (;;) {
@@ -328,7 +299,6 @@ static void guest_cxa_finalize(void *dso) {
         if (!found) break;
         if (e.kind == 0 && e.plain_fn) e.plain_fn();
         else if (e.kind == 1 && e.cxa_fn) e.cxa_fn(e.arg);
-        else if (e.kind == 2 && e.block) ((CiBlockLayout *)e.block)->invoke(e.block);
     }
 }
 
@@ -372,13 +342,6 @@ static void ci_run_quick_atexit(void) {
 
 static void ci_atexit_clear(void) {
     pthread_mutex_lock(&g_ci_atexit_mu);
-#ifdef __APPLE__
-    for (size_t i = 0; i < g_ci_atexit_count; i++) {
-        if (g_ci_atexit[i].kind == 2 && g_ci_atexit[i].block) {
-            _Block_release(g_ci_atexit[i].block);
-        }
-    }
-#endif
     free(g_ci_atexit);
     g_ci_atexit = NULL;
     g_ci_atexit_count = 0;
@@ -514,6 +477,100 @@ static void (*guest_signal(int sig, void (*func)(int)))(int) {
     act.sa_flags = SA_RESTART;
     if (guest_sigaction(sig, &act, &oact) != 0) return SIG_ERR;
     return oact.sa_handler;
+}
+
+static void guest__exit(int code);
+
+static int ci_sig_default_ignores(int sig) {
+    switch (sig) {
+    case SIGCHLD:
+    case SIGURG:
+    case SIGWINCH:
+    case SIGCONT:
+#ifdef SIGINFO
+    case SIGINFO:
+#endif
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int guest_raise(int sig) {
+    if (!atomic_load(&g_ci_job_active)) return raise(sig);
+    if (sig <= 0 || sig >= NSIG) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sig == SIGKILL || sig == SIGSTOP) {
+        guest__exit(128 + sig);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    pthread_mutex_lock(&g_ci_sig_mu);
+    if (g_ci_guest_sigs_valid[sig]) {
+        sa = g_ci_guest_sigs[sig];
+    } else {
+        sa.sa_handler = (sig == SIGPIPE) ? SIG_IGN : SIG_DFL;
+    }
+    if (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN && (sa.sa_flags & SA_RESETHAND)) {
+        g_ci_guest_sigs[sig].sa_handler = SIG_DFL;
+        g_ci_guest_sigs[sig].sa_flags &= ~SA_SIGINFO;
+    }
+    pthread_mutex_unlock(&g_ci_sig_mu);
+    if (sa.sa_handler == SIG_IGN) return 0;
+    if (sa.sa_handler == SIG_DFL) {
+        if (ci_sig_default_ignores(sig)) return 0;
+        guest__exit(128 + sig);
+    }
+    if ((sa.sa_flags & SA_SIGINFO) && sa.sa_sigaction) {
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        si.si_signo = sig;
+        si.si_pid = getpid();
+        sa.sa_sigaction(sig, &si, NULL);
+        return 0;
+    }
+    if (sa.sa_handler) sa.sa_handler(sig);
+    return 0;
+}
+
+static int guest_pthread_kill(pthread_t thread, int sig) {
+    if (!atomic_load(&g_ci_job_active)) return pthread_kill(thread, sig);
+    if (sig < 0 || sig >= NSIG) return EINVAL;
+    if (sig == 0) return pthread_kill(thread, 0);
+    if (pthread_equal(thread, pthread_self())) {
+        return guest_raise(sig) == 0 ? 0 : (errno ? errno : EINVAL);
+    }
+    return EPERM;
+}
+
+static int guest_kill(pid_t pid, int sig) {
+    if (!atomic_load(&g_ci_job_active)) return kill(pid, sig);
+    if (sig < 0 || sig >= NSIG) { errno = EINVAL; return -1; }
+    if (pid == getpid() || pid == 0) {
+        if (sig == 0) return 0;
+        return guest_raise(sig);
+    }
+    errno = EPERM;
+    return -1;
+}
+
+static int guest_killpg(pid_t pgrp, int sig) {
+    if (!atomic_load(&g_ci_job_active)) return killpg(pgrp, sig);
+    if (sig < 0 || sig >= NSIG) { errno = EINVAL; return -1; }
+    if (pgrp == 0 || pgrp == getpgrp()) {
+        if (sig == 0) return 0;
+        return guest_raise(sig);
+    }
+    errno = EPERM;
+    return -1;
+}
+
+static void guest_abort(void) {
+    if (!atomic_load(&g_ci_job_active)) abort();
+    (void)guest_raise(SIGABRT);
+    guest__exit(128 + SIGABRT);
 }
 
 static int guest_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
@@ -922,6 +979,16 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         return (void *)guest_sigaction;
     if (!strcmp(symbol, "_signal") || !strcmp(symbol, "_bsd_signal"))
         return (void *)guest_signal;
+    if (!strcmp(symbol, "_raise"))
+        return (void *)guest_raise;
+    if (!strcmp(symbol, "_pthread_kill"))
+        return (void *)guest_pthread_kill;
+    if (!strcmp(symbol, "_kill"))
+        return (void *)guest_kill;
+    if (!strcmp(symbol, "_killpg"))
+        return (void *)guest_killpg;
+    if (!strcmp(symbol, "_abort"))
+        return (void *)guest_abort;
     if (!strcmp(symbol, "_atexit"))
         return (void *)guest_atexit;
     if (!strcmp(symbol, "___cxa_atexit"))
@@ -930,10 +997,6 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         return (void *)guest_cxa_finalize;
     if (!strcmp(symbol, "_at_quick_exit"))
         return (void *)guest_at_quick_exit;
-#ifdef __APPLE__
-    if (!strcmp(symbol, "_atexit_b"))
-        return (void *)guest_atexit_b;
-#endif
     return NULL;
 }
 
@@ -997,6 +1060,7 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_objc_setEnumerationMutationHandler",
         "_sigvec",
         "_sigset",
+        "_atexit_b",
         "_alarm",
         "_ualarm",
         "_setitimer",
@@ -1468,7 +1532,22 @@ int henge_tl_run_ci(const char *path,
     }
 
     const char *actual_in = (in_path && *in_path) ? in_path : "/dev/null";
-    int in_fd = open(actual_in, O_RDONLY);
+    int in_fd = open(actual_in, O_RDONLY | O_NONBLOCK);
+    if (in_fd >= 0) {
+        struct stat st_in;
+        int ok_in = (fstat(in_fd, &st_in) == 0) && (S_ISREG(st_in.st_mode) || !strcmp(actual_in, "/dev/null"));
+        if (!ok_in) {
+            close(in_fd);
+            free(av); free(ev);
+            pthread_mutex_lock(&g_ci_env_mu); ci_env_clear_locked(); pthread_mutex_unlock(&g_ci_env_mu);
+            snprintf(err, errlen, "stdin_path must be a regular file or /dev/null.");
+            atomic_store(&g_ci_in_flight, 0);
+            pthread_mutex_unlock(&g_ci_mu);
+            return -1;
+        }
+        int fl = fcntl(in_fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(in_fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
     int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
     if (in_fd < 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
         int e = errno;

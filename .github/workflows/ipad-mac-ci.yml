@@ -203,13 +203,15 @@ jobs:
               # 1. fd discovers files in isolated workspace
               LIST=$(ipad-exec --push-dir "$TMP_DIR" "$BINS/fd-macos-arm64" -- --type f . .)
               echo "$LIST" | grep -q 'source.json'
-              # 2. jq parses SideStore JSON natively on A12Z and verify live release downloadURL returns HTTP 200
-              VERS=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0].version' source.json)
-              DL_URL=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0].downloadURL' source.json)
-              echo "Latest SideStore version via A12Z jq: $VERS ($DL_URL)"
-              test -n "$VERS"
-              test -n "$DL_URL"
-              curl -fsSIL -o /dev/null "$DL_URL"
+              # 2. jq parses SideStore JSON natively on A12Z and verify live release asset HTTP 200 + Content-Length match
+              META=$(ipad-exec --push "$TMP_DIR/source.json:source.json" "$BINS/jq-macos-arm64" -- -r '.apps[0].versions[0] | [.version, .buildVersion, (.size|tostring), .downloadURL] | @tsv' source.json)
+              IFS=$'\t' read -r VERS BLD EXP_SIZE DL_URL <<< "$META"
+              echo "Latest SideStore release via A12Z jq: v${VERS} (build ${BLD}, ${EXP_SIZE}B) -> ${DL_URL}"
+              test -n "$VERS" && test -n "$BLD" && test -n "$EXP_SIZE" && test -n "$DL_URL"
+              HEAD_HDRS=$(curl -fsSIL "$DL_URL")
+              ACTUAL_LEN=$(printf '%s\n' "$HEAD_HDRS" | awk 'tolower($1)=="content-length:" {gsub(/\r/,"",$2); len=$2} END{print len}')
+              echo "Verified live release asset Content-Length: ${ACTUAL_LEN}B (expected ${EXP_SIZE}B)"
+              test "$ACTUAL_LEN" = "$EXP_SIZE"
               # 3. sd transforms config + rg validates output
               TRANS=$(printf 'pipeline=slow\n' | ipad-exec --stdin - "$BINS/sd-macos-arm64" -- 'slow' 'a12z-native-fast')
               MATCH=$(printf '%s\n' "$TRANS" | ipad-exec --stdin - "$BINS/rg-macos-arm64" -- 'a12z-native-fast')
@@ -225,7 +227,10 @@ jobs:
     environment: ipad-a12z-hardware
     timeout-minutes: 5
     steps:
-      - name: Verify iPad CIWorker Health, Completed Commands & JIT Delta
+      - name: Check out reviewed revision
+        uses: actions/checkout@v4
+
+      - name: Verify iPad CIWorker Health, Installed Build, Completed Commands & JIT Delta
         shell: bash
         env:
           PRE_JOBS_RUN: ${{ needs.pre-matrix-telemetry.outputs.jobs_run }}
@@ -241,12 +246,18 @@ jobs:
           import json, os, sys
           h = json.loads(sys.argv[1])
           assert h.get("ok") is True and h.get("jit_ready") is True and h.get("wedged") is False, h
+          feed = json.load(open("sidestore-source.json", "r", encoding="utf-8"))
+          latest = feed["apps"][0]["versions"][0]
+          assert h.get("version") == latest["version"] and h.get("build") == latest["buildVersion"], (
+              f"Installed iPad build mismatch: got {h.get('version')} ({h.get('build')}), "
+              f"expected {latest['version']} ({latest['buildVersion']})"
+          )
           pre_jobs = int(os.environ["PRE_JOBS_RUN"])
           pre_jit = int(os.environ["PRE_JIT_BYTES"])
           pre_boot = os.environ["PRE_BOOT_ID"]
           jobs_delta = int(h["jobs_run"]) - pre_jobs
           jit_delta = int(h["jit_used_bytes"]) - pre_jit
-          print(f"Boot ID: {pre_boot} -> {h.get('boot_id', '')}")
+          print(f"Installed build: v{h['version']} ({h['build']}) | Boot ID: {pre_boot} -> {h.get('boot_id', '')}")
           print(f"Completed native commands delta: +{jobs_delta} ({pre_jobs} -> {h['jobs_run']})")
           print(f"JIT arena delta: {jit_delta} B ({pre_jit} -> {h['jit_used_bytes']})")
           assert h.get("boot_id", "") == pre_boot, f"Unexpected worker restart during matrix: {pre_boot} -> {h.get('boot_id')}"
