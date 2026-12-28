@@ -19,6 +19,15 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.0.21",
+          "buildVersion": "328",
+          "date": "2026-12-28T07:08:45Z",
+          "localizedDescription": "iDream v0.0.21 (build 328): boot-only safe workspace pruning, unified 32 MiB payload cap, queue expiry, preallocated init order, tl_run_main_ex loader error channel, and nested re-export depth preservation.",
+          "downloadURL": "https://github.com/anshpay/iDream/releases/download/v0.0.21/iDream-v0.0.21-build328.ipa",
+          "size": 17302149,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.0.20",
           "buildVersion": "325",
           "date": "2026-12-28T06:38:58Z",
