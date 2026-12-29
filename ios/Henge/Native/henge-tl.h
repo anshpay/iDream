@@ -53,6 +53,10 @@ typedef struct HengeCiCapture {
     char     missing_called[256];
 } HengeCiCapture;
 
+int henge_tl_ci_init_mode(int ci_once);
+int henge_tl_run_ci_mode(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
+                         const char *cwd, const char *in_path, int (*start_timeout)(void *ctx), void *ctx,
+                         int ci_once, HengeCiCapture *cap, char *err, size_t errlen);
 int henge_tl_run_ci(const char *path,
                     int argc, const char *const *argv,
                     int envc, const char *const *envp,

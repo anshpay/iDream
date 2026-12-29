@@ -126,6 +126,7 @@ final class CIWorker: ObservableObject {
         let envMap: [String: String]
         let stdinData: Data?
         let reqMutableEpoch: UInt64?
+        var ciOnce: Bool = false
     }
 
     private final class QueuedJob {
@@ -182,8 +183,16 @@ final class CIWorker: ObservableObject {
     private var mutableEpoch: UInt64 = 1
     private let bootID: String = UUID().uuidString
     private let bootDate: Date = Date()
+    private let ciOnceMode: Bool
+    private var swiftConsumed = false
     private var authToken: String = ""
     private var cacheEpoch: String = ""
+
+    private init() {
+        let once = ProcessInfo.processInfo.arguments.contains("--ci-mode=swift")
+        self.ciOnceMode = once
+        _ = henge_tl_ci_init_mode(once ? 1 : 0)
+    }
 
     private var docsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -744,6 +753,9 @@ final class CIWorker: ObservableObject {
         guard isAuthorized(head.headers) else {
             failReadingLocked(state, 401, "Unauthorized: missing or invalid Bearer token"); return
         }
+        if ciOnceMode {
+            failReadingLocked(state, 403, "CAS writes are disabled in single-use swift mode"); return
+        }
         let digest = String(head.route.dropFirst("/cas/".count))
         guard Self.isValidSHA256(digest) else {
             failReadingLocked(state, 400, "Invalid CAS sha256 digest"); return
@@ -1212,6 +1224,9 @@ final class CIWorker: ObservableObject {
         let conn = state.conn, connID = state.connID, cancelFlag = state.cancelFlag, generation = state.generation
         let route = req.route
         state.currentKeepAlive = req.keepAlive
+        if req.method == "HEAD" && ciOnceMode {
+            sendRawJSON(403, body: Data(), on: conn, connID: connID, keepAlive: false, contentType: nil, headContentLength: 0); return
+        }
         if req.method == "HEAD" && route.hasPrefix("/cas/") {
             guard isAuthorized(req.headers) else {
                 sendRawJSON(401, body: Data(), on: conn, connID: connID, keepAlive: false, contentType: nil, headContentLength: 0); return
@@ -1267,7 +1282,9 @@ final class CIWorker: ObservableObject {
                 "guest_keys_reclaimed": Int(henge_tl_ci_keys_reclaimed()),
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
                 "active_jobs": activeJobs,
-                "max_parallel": Self.maxParallelSlots,
+                "ci_mode": ciOnceMode ? "swift" : "pool",
+                "consumed": ciOnceMode ? swiftConsumed : false,
+                "max_parallel": ciOnceMode ? 1 : Self.maxParallelSlots,
                 "queued_jobs": queuedJobs,
                 "queued_payload_bytes": queuedPayloadBytes,
                 "outbound_response_bytes": totalOutboundBytes,
@@ -1284,6 +1301,10 @@ final class CIWorker: ObservableObject {
         if req.method == "POST" && route == "/fence" {
             guard isAuthorized(req.headers) else {
                 sendJSON(401, ["ok": false, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
+                return
+            }
+            if ciOnceMode {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Fence is disabled in single-use swift mode"], on: conn, connID: connID)
                 return
             }
             let wedged = henge_tl_ci_wedged() != 0
@@ -1316,6 +1337,9 @@ final class CIWorker: ObservableObject {
                 sendJSON(401, ["ok": false, "pre_dispatch": true, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
                 return
             }
+            if ciOnceMode && route == "/batch" {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Batch execution is disabled in single-use swift mode"], on: conn, connID: connID); return
+            }
             let ct = req.headers["content-type"]?.lowercased() ?? ""
             guard ct.hasPrefix("application/json") else {
                 sendJSON(415, ["ok": false, "pre_dispatch": true, "error": "Content-Type must be application/json"], on: conn, connID: connID)
@@ -1332,6 +1356,17 @@ final class CIWorker: ObservableObject {
             guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
                 sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid JSON body"], on: conn, connID: connID)
                 return
+            }
+            if ciOnceMode, let rawBoot = json["expected_boot_id"], !(rawBoot is NSNull) {
+                guard let expectedBoot = rawBoot as? String, !expectedBoot.isEmpty else {
+                    sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid 'expected_boot_id' in JSON body"], on: conn, connID: connID); return
+                }
+                if expectedBoot != self.bootID {
+                    sendJSON(409, ["ok": false, "pre_dispatch": true, "stale_boot_id": true, "boot_id": self.bootID, "error": "Stale expected_boot_id"], on: conn, connID: connID); return
+                }
+            }
+            if ciOnceMode && swiftConsumed {
+                sendJSON(409, ["ok": false, "pre_dispatch": true, "consumed": true, "error": "Single-use swift worker already consumed; relaunch required"], on: conn, connID: connID); return
             }
             var commands = [json]
             var batchTimeout: TimeInterval?
@@ -1366,6 +1401,12 @@ final class CIWorker: ObservableObject {
                 self.closeConnectionLocked(state)
                 return
             }
+            if ciOnceMode {
+                if swiftConsumed {
+                    sendJSON(409, ["ok": false, "pre_dispatch": true, "consumed": true, "error": "Single-use swift worker already consumed; relaunch required"], on: conn, connID: connID); return
+                }
+                swiftConsumed = true
+            }
 
             let job = QueuedJob(state: state, specs: specs, payloadBytes: jobPayloadBytes,
                                 queueTimeout: reqQueueTimeout, batchTimeout: batchTimeout, failFast: failFast, parallel: parallelism)
@@ -1385,7 +1426,8 @@ final class CIWorker: ObservableObject {
             expiryTimer.resume()
             ensureReceiveLocked(state)
 
-            if execDrainers < Self.maxParallelSlots {
+            let maxDrainers = ciOnceMode ? 1 : Self.maxParallelSlots
+            if execDrainers < maxDrainers {
                 execDrainers += 1
                 execQueue.async { [weak self] in
                     self?.drainExecQueue()
@@ -1479,6 +1521,24 @@ final class CIWorker: ObservableObject {
             if casEntry == nil && stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must be a regular file"], on: conn, connID: connID)
                 return nil
+            }
+            if ciOnceMode {
+                let rawLexical = rawPath.hasPrefix("/Documents/")
+                    ? (docsURL.path + "/" + String(rawPath.dropFirst("/Documents/".count)))
+                    : (rawPath.hasPrefix("/") ? rawPath : (ciRootURL.path + "/" + rawPath))
+                var rawSt = stat()
+                guard casEntry == nil,
+                      isWithin(binPath, root: immutableRoot),
+                      binPath.hasSuffix("/usr/bin/swift-frontend"),
+                      lstat(rawLexical, &rawSt) == 0, (rawSt.st_mode & S_IFMT) == S_IFREG,
+                      lstat(binPath, &binSt) == 0, (binSt.st_mode & S_IFMT) == S_IFREG else {
+                    sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Single-use swift mode only allows regular swift-frontend under Documents/CI/immutable"], on: conn, connID: connID)
+                    return nil
+                }
+                guard ownJobDir != nil else {
+                    sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Single-use swift mode requires an isolated job directory under Documents/CI/jobs"], on: conn, connID: connID)
+                    return nil
+                }
             }
 
             let rawArgs: [String]
@@ -1662,9 +1722,13 @@ final class CIWorker: ObservableObject {
                 return nil
             }
 
+            if ciOnceMode && usesSharedMutable {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Single-use swift mode forbids shared mutable paths"], on: conn, connID: connID)
+                return nil
+            }
             return RunSpec(binPath: binPath, cwdPath: cwdPath, ownedJobDir: ownJobDir, canCleanupCwd: canCleanupCwd,
                            resolvedStdinPath: resolvedStdinPath, reqTimeout: reqTimeout, extraArgs: extraArgs,
-                           envMap: envMap, stdinData: stdinData, reqMutableEpoch: reqMutableEpoch)
+                           envMap: envMap, stdinData: stdinData, reqMutableEpoch: reqMutableEpoch, ciOnce: ciOnceMode)
         }
     }
 
@@ -2008,8 +2072,9 @@ final class CIWorker: ObservableObject {
         let envStrings = job.envMap.map { "\($0.key)=\($0.value)" }
         let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
         let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
+        var retainGuestStrings = false
         defer {
-            if !timedOut {
+            if !timedOut && !retainGuestStrings {
                 for p in cArgv { free(p) }
                 for p in cEnvp { free(p) }
             }
@@ -2030,18 +2095,20 @@ final class CIWorker: ObservableObject {
         capture.stderr_buf = captureBufs.stderr.assumingMemoryBound(to: UInt8.self)
         capture.stderr_cap = captureBufs.capacity
         var startTimeout = startTimeout
+        if job.ciOnce { retainGuestStrings = true }
         let rc: Int32 = cArgv.withUnsafeBufferPointer { ab in
             cEnvp.withUnsafeBufferPointer { eb in
                 let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
                 let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
                 return withUnsafeMutablePointer(to: &startTimeout) { ctx in
-                    henge_tl_run_ci(
+                    henge_tl_run_ci_mode(
                         job.binPath,
                         Int32(argvStrings.count), avPtr,
                         Int32(envStrings.count), evPtr,
                         job.cwdPath,
                         finalInPath.isEmpty ? nil : finalInPath,
                         { $0!.assumingMemoryBound(to: (() -> Int32).self).pointee() }, ctx,
+                        job.ciOnce ? 1 : 0,
                         &capture,
                         &errBuf, errBuf.count
                     )

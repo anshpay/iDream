@@ -25,6 +25,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 #define TL_PAGE 0x4000ull
 #define TL_MAX_SEGS 32
@@ -148,6 +151,34 @@ static TlImage *g_order[TL_MAX_IMAGES];
 static _Atomic int g_norder;
 static _Atomic int g_ntlv;
 static _Atomic int g_nrx_cache;
+static int g_ci_once_tx_used;
+static int g_ci_once_registered;
+static char g_ci_once_root[PATH_MAX];
+static uint16_t g_ci_once_seen_mask;
+
+typedef struct {
+    const char *rel;
+    size_t bytes;
+    const char *sha256;
+} TlCiOnceAllowEntry;
+
+static const TlCiOnceAllowEntry g_ci_once_allow[15] = {
+    {"usr/bin/swift-frontend", 166545952, "7feaaeba3e1d7d9a82518f43920f33fc8564d4129579a3dceb52ecd7efce9abe"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftBasicFormat.dylib", 523584, "63909d4203ccfbde668618daa1ba83a5a2c8c858b5109819098af988a06de454"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftCompilerPluginMessageHandling.dylib", 904016, "6a8f3d6f025cd214ca06fb896de4bd03bf873a23b25654932fb0b5b1f4ec1bc9"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftDiagnostics.dylib", 246608, "79d2bf8fb0c477faf2787c694640221fa8f11e46821836ec38497e47398c7cdb"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftIDEUtils.dylib", 391040, "6b54506173b66ec1a4c8e3b314f8e4663da4a12e417f454e8027f033814b1275"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftIfConfig.dylib", 841776, "207ad408c6b91fc6cb3d0b58fc03d5e6c459027b8f3c229c48b05972af0a107a"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftLexicalLookup.dylib", 419536, "f38423767fd5c82281d51ab7988f78c0f73bd53ca0adac564bf4b39c41a69e7c"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftOperators.dylib", 586736, "df814c47ec52db73f1aca297c515c5fe9ced30d6750344b942cac11c61d84c4b"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftParser.dylib", 2740800, "aa88e79db030124dad623b87f1c38fd7df4b57bfe766a3874cd6b0038be7734c"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftParserDiagnostics.dylib", 1428128, "703533e9e8475c3b3affd995e6038415b75c43950d48efae46e0c135acef4abe"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntax.dylib", 13457760, "8a4eb2cd056e1a4cbedd1e98aec94229271106e549d4b13d2deb96fa38df2512"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntaxBuilder.dylib", 1138672, "8ec3e14a9bd49e35ebf1c74f3df91d3392c9a349e7f0e4b7adfd956b3f58b99f"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntaxMacroExpansion.dylib", 779664, "3b9119930c4e5a8be3b5b64e288f4e5a81a7de3feb7490fac20ac3dfa0470d73"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntaxMacros.dylib", 168944, "432fd0fb5bd3f191675027166a9699fcdbce89eb7c83379ad8cf0c349f2290d1"},
+    {"usr/lib/swift/host/compiler/lib_CompilerSwiftWarningControl.dylib", 371552, "e9dfe268e9954e3fadc984fb9a4a5553a478be9b917f310392c2bf5463920a9c"},
+};
 static _Atomic int g_jit_mode_atomic;
 static int g_code_alias = -1;
 static int g_data_inplace = -1;
@@ -1159,7 +1190,7 @@ static void probe_jit_modes_locked(void) {
 void tl_probe_jit_modes(TlHost *host) {
     if (!host) return;
     pthread_mutex_lock(&g_lock);
-    if (quiescent_locked()) {
+    if (quiescent_locked() && !g_ci_once_tx_used && !g_ci_once_registered) {
         if (g_host != host) g_host = host;
         probe_jit_modes_locked();
     }
@@ -1213,6 +1244,13 @@ static int load_deps(TlImage *im, char *err, size_t errlen) {
         if (name[0] == '@') {
             char path[PATH_MAX];
             if (expand_path(im, name, path, sizeof path) && file_exists(path)) {
+                if (g_host->ci_once) {
+                    struct stat lst;
+                    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+                        set_err(err, errlen, "%s: symlink or non-regular dependency %s rejected", im->path, name);
+                        return -1;
+                    }
+                }
                 char real[PATH_MAX];
                 if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
                 dep->tl = load_one(real, err, errlen);
@@ -2730,7 +2768,7 @@ static uint64_t host_symbol(void *handle, const char *install_name, const char *
         void *s = curl_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
-    if ((tl_loading_ns() || g_host->require_snapshot) && !g_host->processes_as_threads && g_host->shim_lookup) {
+    if ((tl_loading_ns() || g_host->require_snapshot || g_host->ci_once) && !g_host->processes_as_threads && g_host->shim_lookup) {
         void *s = g_host->shim_lookup(install_name ? install_name : "", sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
@@ -3392,7 +3430,7 @@ static void register_swift(TlImage *im) {
     static void (*protos)(const void *, const void *), (*confs)(const void *, const void *), (*types)(const void *, const void *);
     uint64_t n;
     uint8_t *p;
-    if (!protos) {
+    if (!protos || !confs || !types) {
         protos = dlsym(RTLD_DEFAULT, "swift_registerProtocols");
         confs = dlsym(RTLD_DEFAULT, "swift_registerProtocolConformances");
         types = dlsym(RTLD_DEFAULT, "swift_registerTypeMetadataRecords");
@@ -3564,6 +3602,7 @@ static int run_one_initializer(TlImage *im) {
     if (has_objc(im)) {
         void (*load)(const char *, const void *) = dlsym(RTLD_DEFAULT, "_objc_load_image");
         if (load) load(im->path, im->base);
+        else if (g_host && g_host->ci_once) { failed = 1; goto init_done; }
     }
     ProgramVars vars = {im->base, _NSGetArgc(), (const char ***)_NSGetArgv(), (const char ***)_NSGetEnviron(),
                         (const char **)_NSGetProgname()};
@@ -3591,8 +3630,9 @@ static int run_one_initializer(TlImage *im) {
         }
     });
     ctx.completed = 1;
+init_done:
     pthread_cleanup_pop(1);
-    return 0;
+    return failed ? -1 : 0;
 }
 
 static int run_initializers_prepared(TlVisitSet *order) {
@@ -3779,6 +3819,10 @@ static void mark_reachable_rec(TlImage *cur, TlVisitSet *vs) {
 void tl_quiesce_reap_ns(int ns) {
     if ((unsigned)ns >= TL_MAX_NS) return;
     pthread_mutex_lock(&g_lock);
+    if (g_ci_once_registered || (g_host && g_host->ci_once)) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     pthread_rwlock_wrlock(&g_reg_lock);
     g_active_exec_ns[ns] = NULL;
     g_nactive_dlopen[ns] = 0;
@@ -3932,6 +3976,42 @@ static int is_pending_image(const TlImage *im) {
     return 0;
 }
 
+static int ci_once_verify_image(const TlImage *im, char *err, size_t errlen) {
+    int idx = -1;
+    if (g_npending == 0) {
+        size_t plen = strlen(im->path), rlen = strlen(g_ci_once_allow[0].rel);
+        if (plen > rlen + 1 && im->path[plen - rlen - 1] == '/' &&
+            !strcmp(im->path + plen - rlen, g_ci_once_allow[0].rel) && (plen - rlen - 1) < sizeof g_ci_once_root) {
+            memcpy(g_ci_once_root, im->path, plen - rlen - 1);
+            g_ci_once_root[plen - rlen - 1] = '\0';
+            idx = 0;
+        }
+    } else {
+        size_t rlen = strlen(g_ci_once_root);
+        if (rlen > 0 && !strncmp(im->path, g_ci_once_root, rlen) && im->path[rlen] == '/')
+            for (int i = 1; i < 15; i++)
+                if (!strcmp(im->path + rlen + 1, g_ci_once_allow[i].rel)) { idx = i; break; }
+    }
+    if (idx < 0) return set_err(err, errlen, "%s: binary is not in pinned allowlist", im->path), -1;
+    if (g_ci_once_seen_mask & (1u << idx)) return set_err(err, errlen, "%s: duplicate allowlisted image", im->path), -1;
+    if (im->maplen != g_ci_once_allow[idx].bytes)
+        return set_err(err, errlen, "%s: size mismatch (%zu != %zu)", im->path, im->maplen, g_ci_once_allow[idx].bytes), -1;
+#ifdef __APPLE__
+    unsigned char md[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(im->map, (CC_LONG)im->maplen, md);
+    static const char hex[] = "0123456789abcdef";
+    char got[65];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) { got[2 * i] = hex[md[i] >> 4]; got[2 * i + 1] = hex[md[i] & 15]; }
+    got[64] = '\0';
+    if (strcmp(got, g_ci_once_allow[idx].sha256) != 0)
+        return set_err(err, errlen, "%s: SHA-256 digest mismatch", im->path), -1;
+#else
+    return set_err(err, errlen, "%s: SHA-256 verification unavailable on this host", im->path), -1;
+#endif
+    g_ci_once_seen_mask |= (uint16_t)(1u << idx);
+    return 0;
+}
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     struct stat st;
     /* Reuse images already mapped in the active load transaction (diamond & cyclic deps) before checking cache freshness. */
@@ -4019,7 +4099,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     }
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
-    im->fd = open(path, O_RDONLY | O_NONBLOCK);
+    im->fd = open(path, O_RDONLY | O_NONBLOCK | (g_host->ci_once ? O_NOFOLLOW : 0));
     if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); if (im->fd >= 0) close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
     if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
         set_err(err, errlen, "cannot load %s: not a regular non-empty Mach-O file", path);
@@ -4035,6 +4115,14 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     im->maplen = (size_t)st.st_size;
     im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
     if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); close(im->fd); free(im->path); free(im->dir); free(im); return NULL; }
+    if (g_host->ci_once && ci_once_verify_image(im, err, errlen) != 0) {
+        munmap(im->map, im->maplen);
+        close(im->fd);
+        free(im->path);
+        free(im->dir);
+        free(im);
+        return NULL;
+    }
     if (parse(im, err, errlen)) {
         munmap(im->map, im->maplen);
         close(im->fd);
@@ -4056,13 +4144,13 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
             return NULL;
         }
     }
-    if (g_host->require_snapshot) {
-        if (slice_has_objc(im)) {
+    if (g_host->require_snapshot || g_host->ci_once) {
+        if (g_host->require_snapshot && slice_has_objc(im)) {
             set_err(err, errlen, "%s: Objective-C image cannot be safely snapshotted/reset for multi-run CI", im->path);
             release_image_resources(im);
             return NULL;
         }
-        if (slice_has_swift(im)) {
+        if (g_host->require_snapshot && slice_has_swift(im)) {
             set_err(err, errlen, "%s: Swift metadata image cannot be safely snapshotted/reset for multi-run CI", im->path);
             release_image_resources(im);
             return NULL;
@@ -4126,6 +4214,12 @@ static void rollback_batch(TlImage **batch, int n) {
 }
 
 static void rollback_pending_locked(void) {
+    if (g_ci_once_registered) {
+        g_npending = 0;
+        g_pending_main = NULL;
+        g_tx_has_mark = 0;
+        return;
+    }
     int n = g_npending;
     if (n <= 0) {
         g_pending_main = NULL;
@@ -4191,7 +4285,7 @@ typedef struct TlLoadTx {
 static void load_tx_cleanup(void *arg) {
     TlLoadTx *tx = (TlLoadTx *)arg;
     if (!tx->committed) {
-        rollback_pending_locked();
+        if (!g_ci_once_registered) rollback_pending_locked();
         if (tx->init_order) visit_free(tx->init_order);
     }
     g_pending_main = NULL;
@@ -4223,6 +4317,15 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         reap_retired_locked();
         g_ci_run_gen_ns[ns]++;
     }
+    if (g_host->ci_once) {
+        g_ci_once_root[0] = '\0';
+        g_ci_once_seen_mask = 0;
+        struct stat lst;
+        if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+            set_err(err, errlen, "%s: symlink or non-regular executable rejected", path);
+            return NULL;
+        }
+    }
     char real[PATH_MAX];
     if (!realpath(path, real)) {
         set_err(err, errlen, "cannot find %s", path);
@@ -4234,6 +4337,11 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     TlImage *batch[512];
     if (n > 0) memcpy(batch, g_pending, (size_t)n * sizeof *batch);
     if (!exe) {
+        rollback_pending_locked();
+        return NULL;
+    }
+    if (g_host->ci_once && (n != 15 || g_ci_once_seen_mask != 0x7FFFu)) {
+        set_err(err, errlen, "%s: incomplete pinned image closure (%d/15)", exe->path, n);
         rollback_pending_locked();
         return NULL;
     }
@@ -4290,7 +4398,19 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         if (slice_has_objc(batch[i])) nobjc_pre++;
     }
     void (*objc_map)(unsigned, const char *const *, const struct mach_header *const *) = NULL;
-    if (nobjc_pre) {
+    if (g_host->ci_once) {
+        objc_map = dlsym(RTLD_DEFAULT, "_objc_map_images");
+        if (!(objc_map &&
+              dlsym(RTLD_DEFAULT, "_objc_load_image") &&
+              dlsym(RTLD_DEFAULT, "swift_registerProtocols") &&
+              dlsym(RTLD_DEFAULT, "swift_registerProtocolConformances") &&
+              dlsym(RTLD_DEFAULT, "swift_registerTypeMetadataRecords"))) {
+            visit_free(init_order);
+            rollback_pending_locked();
+            set_err(err, errlen, "missing required Objective-C or Swift runtime registration hooks");
+            return NULL;
+        }
+    } else if (nobjc_pre) {
         objc_map = dlsym(RTLD_DEFAULT, "_objc_map_images");
         if (!objc_map) {
             visit_free(init_order);
@@ -4429,6 +4549,12 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         if (has_objc(batch[i])) mhs[nobjc] = (const void *)batch[i]->base, paths[nobjc++] = batch[i]->path;
 
     /* Past all fallible checks: safe to commit irreversible host runtime registrations, linked flags, and active pins. */
+    if (g_host->ci_once) {
+        pthread_rwlock_wrlock(&g_reg_lock);
+        g_active_exec_ns[ns] = exe;
+        pthread_rwlock_unlock(&g_reg_lock);
+        g_ci_once_registered = 1;
+    }
     for (int i = 0; i < n; i++) register_swift(batch[i]);
     for (int i = 0; i < n; i++)
         if (batch[i]->ns) keep_own_categories(batch[i]);
@@ -4476,6 +4602,21 @@ static TlImage *load_and_link(TlHost *host, const char *path, int ns, char *err,
     TlLoadTx tx = {.committed = 0, .old_cancel = PTHREAD_CANCEL_ENABLE, .init_order = &init_order};
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &tx.old_cancel);
     pthread_mutex_lock(&g_lock);
+    if (host && host->ci_once) {
+        if (ns != 1 || g_ci_once_tx_used || g_ci_once_registered || g_norder != 0 || g_images != NULL ||
+            !quiescent_locked() || (g_host && g_host != host)) {
+            pthread_mutex_unlock(&g_lock);
+            pthread_setcancelstate(tx.old_cancel, NULL);
+            set_err(err, errlen, "single-use mode requires a fresh namespace 1 load");
+            return NULL;
+        }
+        g_ci_once_tx_used = 1;
+    } else if (g_ci_once_tx_used || g_ci_once_registered || (g_host && g_host->ci_once)) {
+        pthread_mutex_unlock(&g_lock);
+        pthread_setcancelstate(tx.old_cancel, NULL);
+        set_err(err, errlen, "further image loads are disabled in single-use mode");
+        return NULL;
+    }
     if (host && g_host != host) {
         if (!quiescent_locked()) {
             pthread_mutex_unlock(&g_lock);
@@ -4609,6 +4750,7 @@ int tl_reset_ns_dirty(int ns) {
     visit_init(&vs_check);
     int ok = 1;
     pthread_mutex_lock(&g_lock);
+    if (g_ci_once_registered || (g_host && g_host->ci_once)) ok = 0;
     if (ns && g_active_exec_ns[ns]) ok = 0;
     for (int i = 0; ok && i < g_norder; i++) {
         TlImage *o = g_order[i];
@@ -4849,6 +4991,13 @@ static void *rt_dlopen(const char *path, int mode) {
     int ns = ns_of(__builtin_return_address(0));
     TlImage *exe = main_of(ns);
     if (!path) return exe ? (void *)exe : dlopen(NULL, mode);
+    if (g_host && g_host->ci_once) {
+        if (!is_system_path(path) || strstr(path, ".."))
+            return rt_set_dlerror("dlopen(%s) is disabled in single-use mode", path), NULL;
+        char buf[PATH_MAX];
+        const char *host_path = g_host->map_install_name ? g_host->map_install_name(path, buf, sizeof buf) : path;
+        return host_path ? dlopen(host_path, mode) : (rt_set_dlerror("%s is not on this system", path), NULL);
+    }
     int cp_trace = (strstr(path, "GameServices") || strstr(path, "Steam") || strstr(path, "steam") ||
                     strstr(path, "Galaxy") || strstr(path, "ep1") || strstr(path, "DLC") || strstr(path, "dlc"));
     if (cp_trace) tl_log("dlopen trace: raw=%s", path);
@@ -6669,7 +6818,7 @@ static CFBundleRef rt_CFBundleGetMainBundle(void) {
 static void *cf_override(const char *sym) {
     if (!strcmp(sym, "_CFBundleGetMainBundle")) return (void *)rt_CFBundleGetMainBundle;
     if (!strcmp(sym, "_CFBundleGetBundleWithIdentifier")) return (void *)rt_CFBundleGetBundleWithIdentifier;
-    if (!g_host || !g_host->require_snapshot) {
+    if (!g_host || (!g_host->require_snapshot && !g_host->ci_once)) {
         if (!strcmp(sym, "_CFBundleGetFunctionPointerForName")) return (void *)rt_CFBundleGetFunctionPointerForName;
         if (!strcmp(sym, "_CFBundleGetDataPointerForName")) return (void *)rt_CFBundleGetDataPointerForName;
     }
@@ -7040,8 +7189,8 @@ void *tl_runtime_lookup(const char *sym) {
     };
     for (size_t i = 0; i < sizeof table / sizeof *table; i++)
         if (!strcmp(sym, table[i].name)) return table[i].fn;
-    /* Do not register irreversible process-wide dyld callbacks in multi-run CI snapshot mode. */
-    if (!g_host || !g_host->require_snapshot) {
+    /* Do not register irreversible process-wide dyld callbacks in CI modes. */
+    if (!g_host || (!g_host->require_snapshot && !g_host->ci_once)) {
         for (size_t i = 0; i < sizeof dyld_callbacks / sizeof *dyld_callbacks; i++)
             if (!strcmp(sym, dyld_callbacks[i].name)) return dyld_callbacks[i].fn;
     }

@@ -233,6 +233,22 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
 
 static _Atomic int exit_code;
 static _Atomic uint64_t g_ci_keys_reclaimed = 0;
+static _Atomic int g_ci_once = 0;
+static int g_ci_mode_latched = 0;
+static int g_ci_once_consumed = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+typedef _Bool (__attribute__((swiftcall)) *swift_ios_avail_fn)(intptr_t, intptr_t, intptr_t);
+static swift_ios_avail_fn g_swift_ios_avail = NULL;
+static __attribute__((swiftcall)) _Bool ci_swift_avail_or_variant(
+    intptr_t major, intptr_t minor, intptr_t patch,
+    intptr_t var_major, intptr_t var_minor, intptr_t var_patch) {
+    (void)minor;
+    (void)patch;
+    if (major == 9999) return 1;
+    if (!g_swift_ios_avail) return 0;
+    return g_swift_ios_avail(var_major, var_minor, var_patch);
+}
+#endif
 
 #define CI_MAX_SLOTS 4
 #define CI_MAX_ATEXIT 4096
@@ -2027,6 +2043,12 @@ static int guest_setpriority(int w, unsigned id, int p) { (void)w; (void)id; (vo
 static pid_t guest_setsid(void) { errno = EPERM; return -1; }
 
 static void *ci_shim_lookup(const char *install_name, const char *symbol) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (atomic_load_explicit(&g_ci_once, memory_order_acquire) && g_swift_ios_avail &&
+        install_name && !strcmp(install_name, "/usr/lib/swift/libswiftCore.dylib") &&
+        !strcmp(symbol, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF"))
+        return (void *)ci_swift_avail_or_variant;
+#endif
     if (!strcmp(symbol, "__ZSt9terminatev")) return (void *)guest_abort;
     if (!strcmp(symbol, "__ZSt15set_new_handlerPFvvE")) return (void *)guest_set_new_handler;
     if (!ci_is_libsystem(install_name)) return NULL;
@@ -2437,7 +2459,7 @@ static void ci_close_fd(_Atomic int *fd, FILE *fp) {
 
 /* Closes and frees what a slot without running guest threads holds. 0 when a drainer did not finish by the deadline:
    the slot must then never be used again. */
-static int ci_slot_close(CiSlot *s, const struct timespec *deadline) {
+static int ci_slot_close(CiSlot *s, const struct timespec *deadline, int retain_backing) {
     int ok = 1;
     for (size_t i = 0; i < s->files_count; i++) {
         fpurge(s->files[i]);
@@ -2462,6 +2484,7 @@ static int ci_slot_close(CiSlot *s, const struct timespec *deadline) {
         if (d->started) pthread_join(d->tid, NULL);
         ci_close_fd(&s->drain_fd[i], NULL);
     }
+    if (retain_backing) return ok;
     for (size_t i = 0; i < s->env_count; i++) free(s->env_items[i]);
     free(s->env_items);
     free(s->argv);
@@ -2470,7 +2493,70 @@ static int ci_slot_close(CiSlot *s, const struct timespec *deadline) {
     return ok;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+static void *ci_probe_export(void *handle, const char *sym, const char *expected_base, char *err, size_t errlen) {
+    (void)dlerror();
+    void *p = dlsym(handle, sym);
+    if (!p) return snprintf(err, errlen, "Missing required native export %s in %s.", sym, expected_base), NULL;
+    Dl_info info = {0};
+    const char *base = (dladdr(p, &info) && info.dli_fname) ? strrchr(info.dli_fname, '/') : NULL;
+    base = base ? base + 1 : (info.dli_fname ? info.dli_fname : "");
+    if (strcmp(base, expected_base) != 0)
+        return snprintf(err, errlen, "Export %s provider mismatch (expected %s).", sym, expected_base), NULL;
+    return p;
+}
+
+static int ci_probe_swift_runtime(char *err, size_t errlen) {
+    (void)dlerror();
+    void *h_swift = dlopen("/usr/lib/swift/libswiftCore.dylib", RTLD_NOLOAD | RTLD_LAZY);
+    if (!h_swift) return snprintf(err, errlen, "Native libswiftCore.dylib handle unavailable."), 0;
+    (void)dlerror();
+    void *h_objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOLOAD | RTLD_LAZY);
+    if (!h_objc) return dlclose(h_swift), snprintf(err, errlen, "Native libobjc.A.dylib handle unavailable."), 0;
+    static const char *const sw[] = {
+        "$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF", "swift_registerProtocols",
+        "swift_registerProtocolConformances", "swift_registerTypeMetadataRecords",
+        "swift_stdlib_isStackAllocationSafe", "swift_isClassType",
+    };
+    static const char *const ob[] = {"_objc_map_images", "_objc_load_image"};
+    void *avail = ci_probe_export(h_swift, sw[0], "libswiftCore.dylib", err, errlen);
+    int ok = avail != NULL;
+    for (size_t i = 1; ok && i < sizeof sw / sizeof *sw; i++) ok = ci_probe_export(h_swift, sw[i], "libswiftCore.dylib", err, errlen) != NULL;
+    for (size_t i = 0; ok && i < sizeof ob / sizeof *ob; i++) ok = ci_probe_export(h_objc, ob[i], "libobjc.A.dylib", err, errlen) != NULL;
+    dlclose(h_objc);
+    dlclose(h_swift);
+    if (ok) g_swift_ios_avail = (swift_ios_avail_fn)avail;
+    return ok;
+}
+#else
+static int ci_probe_swift_runtime(char *err, size_t errlen) {
+    return snprintf(err, errlen, "Single-use Swift mode is unavailable on this host."), 0;
+}
+#endif
+
+static int ci_latch_mode_locked(int ci_once) {
+    int want = ci_once ? 1 : 0;
+    if (!g_ci_mode_latched) {
+        if (atomic_load_explicit(&g_ci_host_ready, memory_order_relaxed) ||
+            atomic_load(&g_ci_active_slots) != 0 || g_ci_slot_mask != 0)
+            return 0;
+        atomic_store_explicit(&g_ci_once, want, memory_order_release);
+        g_ci_mode_latched = 1;
+        return 1;
+    }
+    return atomic_load_explicit(&g_ci_once, memory_order_relaxed) == want;
+}
+
+int henge_tl_ci_init_mode(int ci_once) {
+    pthread_mutex_lock(&g_ci_init_mu);
+    int ok = ci_latch_mode_locked(ci_once);
+    pthread_mutex_unlock(&g_ci_init_mu);
+    return ok ? 0 : -1;
+}
+
 static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
+    int ci_once = atomic_load_explicit(&g_ci_once, memory_order_relaxed);
+    if (ci_once && !ci_probe_swift_runtime(err, errlen)) return 0;
     const char *home = getenv("HOME");
     int fd = open(home ? home : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     g_ci_thread_fchdir = (int (*)(int))dlsym(RTLD_DEFAULT, "pthread_fchdir_np");
@@ -2495,7 +2581,7 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
     snprintf(root, sizeof root, "%s/Documents/CI", home ? home : "");
     if (!realpath(root, g_ci_root)) g_ci_root[0] = '\0';
     tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
-    if (g_ci_root[0] && snprintf(g_ci_jobs_prefix, sizeof g_ci_jobs_prefix, "%s/jobs/", g_ci_root) < (int)sizeof g_ci_jobs_prefix)
+    if (!ci_once && g_ci_root[0] && snprintf(g_ci_jobs_prefix, sizeof g_ci_jobs_prefix, "%s/jobs/", g_ci_root) < (int)sizeof g_ci_jobs_prefix)
         g_ci_host.ephemeral_prefix = g_ci_jobs_prefix;
     g_ci_host.map_install_name = tl_ios_map_install_name;
     g_ci_host.shim_lookup = ci_shim_lookup;
@@ -2507,8 +2593,10 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
     g_ci_host.soft_missing = 0;
     g_ci_host.on_missing_call = ci_on_missing_call;
     g_ci_host.case_insensitive_fs = 1;
-    g_ci_host.snapshot_data = 1;
-    g_ci_host.require_snapshot = 1;
+    g_ci_host.snapshot_data = ci_once ? 0 : 1;
+    g_ci_host.require_snapshot = ci_once ? 0 : 1;
+    g_ci_host.strict = ci_once ? 1 : 0;
+    g_ci_host.ci_once = ci_once ? 1 : 0;
     g_ci_host.defer_init = 1;
     g_ci_host.forbid_resolvers = 1;
     g_ci_host.environ_ptr = ci_environ_ptr;
@@ -2527,11 +2615,33 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
 }
 
 /* A free slot (one that already has the program loaded, if any), waiting while there is none; NULL with a reason in rc and err. */
-static CiSlot *ci_slot_acquire(HengeDualMapping *jit, const char *path, int (*start_timeout)(void *), void *ctx, int *rc,
+static CiSlot *ci_slot_acquire(HengeDualMapping *jit, const char *path, int (*start_timeout)(void *), void *ctx, int ci_once, int *rc,
                                char *err, size_t errlen) {
     CiSlot *s = NULL;
     *rc = -1;
     pthread_mutex_lock(&g_ci_init_mu);
+    if (!ci_latch_mode_locked(ci_once)) {
+        snprintf(err, errlen, "CI execution mode mismatch; relaunch required.");
+        pthread_mutex_unlock(&g_ci_init_mu);
+        return NULL;
+    }
+    if (atomic_load_explicit(&g_ci_once, memory_order_relaxed)) {
+        if (atomic_load(&g_ci_wedged)) {
+            snprintf(err, errlen, "%s", CI_WEDGED);
+        } else if (g_ci_once_consumed || g_ci_slot_mask != 0 || atomic_load(&g_ci_active_slots) != 0 ||
+                   atomic_load_explicit(&g_ci_host_ready, memory_order_relaxed)) {
+            snprintf(err, errlen, "Single-use CI mode already consumed; relaunch required.");
+        } else {
+            g_ci_once_consumed = 1;
+            if (ci_init_host(jit, err, errlen)) {
+                g_ci_slot_mask |= 1u;
+                atomic_fetch_add(&g_ci_active_slots, 1);
+                s = &g_ci_slots[0];
+            }
+        }
+        pthread_mutex_unlock(&g_ci_init_mu);
+        return s;
+    }
     while (!atomic_load(&g_ci_wedged) && (g_ci_slot_mask == CI_ALL_SLOTS || (g_ci_slot_mask && g_ci_cold_loads >= CI_COLD_LOADS_PER_IDLE))) {
         struct timespec next = ci_deadline(0);
         next.tv_nsec += 100000000;
@@ -2565,7 +2675,7 @@ static int ci_slot_release(CiSlot *s, int cold, int rc) {
     g_ci_cold_loads += cold;
     atomic_fetch_sub(&g_ci_active_slots, 1);
     if (rc == -2) atomic_store(&g_ci_wedged, 1);
-    else g_ci_slot_mask &= ~(1u << (s - g_ci_slots));
+    else if (!atomic_load_explicit(&g_ci_once, memory_order_relaxed)) g_ci_slot_mask &= ~(1u << (s - g_ci_slots));
     pthread_cond_broadcast(&g_ci_slot_cond);
     pthread_mutex_unlock(&g_ci_init_mu);
     return rc;
@@ -2693,14 +2803,9 @@ static int ci_slot_execute(CiSlot *s, const char *path, int timeout_sec, const s
     return -2;
 }
 
-int henge_tl_run_ci(const char *path,
-                    int argc, const char *const *argv,
-                    int envc, const char *const *envp,
-                    const char *cwd,
-                    const char *in_path,
-                    int (*start_timeout)(void *ctx), void *ctx,
-                    HengeCiCapture *cap,
-                    char *err, size_t errlen) {
+int henge_tl_run_ci_mode(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
+                         const char *cwd, const char *in_path, int (*start_timeout)(void *ctx), void *ctx,
+                         int ci_once, HengeCiCapture *cap, char *err, size_t errlen) {
     if (cap) {
         cap->stdout_captured = 0;
         cap->stdout_total = 0;
@@ -2716,8 +2821,9 @@ int henge_tl_run_ci(const char *path,
         return -1;
     }
     int rc;
-    CiSlot *s = ci_slot_acquire(jit, path, start_timeout, ctx, &rc, err, errlen);
+    CiSlot *s = ci_slot_acquire(jit, path, start_timeout, ctx, ci_once, &rc, err, errlen);
     if (!s) return rc;
+    int once = atomic_load_explicit(&g_ci_once, memory_order_relaxed);
     memset((char *)s + offsetof(CiSlot, exit_code), 0, sizeof *s - offsetof(CiSlot, exit_code));
     s->optind = s->opterr = s->optreset = 1;
     s->umask = 0022;
@@ -2730,13 +2836,13 @@ int henge_tl_run_ci(const char *path,
     if (!s->exe) return ci_slot_release(s, cold > 0, cold < 0 ? -3 : -1);
     int miss_bound = tl_image_missing_count(s->exe), was_dirty = tl_image_needs_reset(s->exe);
     ci_logf("henge: ci: loaded at %p, %zu bytes, %d missing symbols\n", tl_image_base(s->exe), tl_image_size(s->exe), miss_bound);
-    if (!tl_reset_ns_dirty(ns)) {
+    if (!once && !tl_reset_ns_dirty(ns)) {
         snprintf(err, errlen, "A previously executed image or dependency lacks a complete writable-segment snapshot; worker fenced until iDream relaunch.");
         return ci_slot_release(s, cold, -2);
     }
     if (cap) {
         cap->missing_bound = miss_bound;
-        cap->snapshot_reset = was_dirty || tl_image_runs(s->exe) > 0;
+        cap->snapshot_reset = !once && (was_dirty || tl_image_runs(s->exe) > 0);
     }
 
     struct timespec deadline = ci_deadline(2);
@@ -2744,8 +2850,8 @@ int henge_tl_run_ci(const char *path,
     rc = ci_slot_open(s, path, argc, argv, envc, envp, cwd, in_path, cap, err, errlen);
     if (rc == 0 && (timeout_sec = start_timeout(ctx)) <= 0) rc = -4;
     if (rc != 0) {
-        tl_quiesce_reap_ns(ns);
-        return ci_slot_release(s, cold, ci_slot_close(s, &deadline) ? rc : -2);
+        if (!once) tl_quiesce_reap_ns(ns);
+        return ci_slot_release(s, cold, ci_slot_close(s, &deadline, once) ? rc : -2);
     }
     deadline = ci_deadline(timeout_sec);
     int ran = ci_slot_execute(s, path, timeout_sec, &deadline, err, errlen);
@@ -2753,12 +2859,14 @@ int henge_tl_run_ci(const char *path,
 
     /* Confirmed quiescence: main guest thread joined and all spawned guest Mach thread ports are dead.
        Safe to reclaim guest pthread keys, free the job's tables, and drop the namespace's execution pins. */
-    ci_reclaim_guest_pthread_keys(s);
-    tl_quiesce_reap_ns(ns);
+    if (!once) {
+        ci_reclaim_guest_pthread_keys(s);
+        tl_quiesce_reap_ns(ns);
+    }
     /* Bound capture drain under the execution deadline (and max 2s post-exit) so a leaked dup'd fd cannot hang CI. */
     struct timespec drain_deadline = ci_deadline(2);
     if (ci_later(&drain_deadline, &deadline)) drain_deadline = deadline;
-    if (!ci_slot_close(s, &drain_deadline)) {
+    if (!ci_slot_close(s, &drain_deadline, once)) {
         snprintf(err, errlen, "Guest retained an open stdout/stderr descriptor past exit; worker fenced until iDream relaunch.");
         ci_logf("henge: ci: %s teardown failed; wedging worker\n", path);
         return ci_slot_release(s, cold, -2);
@@ -2786,6 +2894,12 @@ int henge_tl_run_ci(const char *path,
     atomic_fetch_add(&g_ci_jobs_run, 1);
     ci_logf("henge: ci: %s returned %d (stdout=%zuB stderr=%zuB)\n", path, code, s->drain[0].total, s->drain[1].total);
     return ci_slot_release(s, cold, code);
+}
+
+int henge_tl_run_ci(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
+                    const char *cwd, const char *in_path, int (*start_timeout)(void *ctx), void *ctx,
+                    HengeCiCapture *cap, char *err, size_t errlen) {
+    return henge_tl_run_ci_mode(path, argc, argv, envc, envp, cwd, in_path, start_timeout, ctx, 0, cap, err, errlen);
 }
 
 /* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256) ---- */

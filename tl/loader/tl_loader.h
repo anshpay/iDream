@@ -81,6 +81,8 @@ typedef struct TlHost {
     const char *ephemeral_prefix;
     int jit_mode, loaded_images, tlv_images, rx_cache_entries;
     size_t (*estimate_jit_need)(const char *path);
+    /* Single-use isolated mode: pinned image closure, strict binding, irreversible runtime pinning. */
+    uint8_t ci_once;
 } TlHost;
 
 /* A region shaped like iOS's (an RX mapping plus an RW alias of the same
