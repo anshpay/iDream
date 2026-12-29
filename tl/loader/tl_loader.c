@@ -45,6 +45,8 @@ typedef struct TlDep {
     int no_library;     /* neither: only the shim can answer */
 } TlDep;
 
+typedef struct TlRxEntry TlRxEntry;
+
 struct TlImage {
     uint64_t image_id;
     char *path, *dir;
@@ -91,6 +93,10 @@ struct TlImage {
     uint64_t bound_run_gen;
     int run_count;
     int missing_count;
+    int ephemeral;
+    uint8_t *rx_spans[TL_MAX_SEGS];
+    size_t rx_lens[TL_MAX_SEGS];
+    TlRxEntry *rx_cache;
     TlImage *next;
     TlImage *retired_next;
 };
@@ -140,6 +146,11 @@ typedef struct {
 static TlArgs g_ns_args[TL_MAX_NS];
 static TlImage *g_order[TL_MAX_IMAGES];
 static _Atomic int g_norder;
+static _Atomic int g_ntlv;
+static _Atomic int g_nrx_cache;
+static _Atomic int g_jit_mode_atomic;
+static int g_code_alias = -1;
+static int g_data_inplace = -1;
 static TlImage *g_active_dlopen_ns[TL_MAX_NS][TL_MAX_DLOPEN];
 static int g_nactive_dlopen[TL_MAX_NS];
 static TlImage *g_active_exec_ns[TL_MAX_NS];
@@ -154,14 +165,12 @@ static TlImage *g_pending[512];
 static int g_npending;
 static TlImage *g_pending_main; /* MH_EXECUTE staged in Phase 1 before registry publication */
 typedef struct TlArenaMark {
-    size_t used;
-    uint8_t *stub_page;
-    uint8_t *stub_end;
-    uint8_t *stub_next;
-    int nmissing;
-    int saved_inplace;
-    int saved_alias;
+    uint8_t *stub_page, *stub_end, *stub_next;
+    int nmissing, saved_inplace, saved_alias;
 } TlArenaMark;
+static uint8_t *g_tx_stub_pages[32];
+static int g_tx_nstub_pages;
+static int g_tx_stub_overflow;
 static TlArenaMark g_tx_mark;
 static int g_tx_has_mark;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -216,6 +225,12 @@ static int visit_mark(TlVisitSet *vs, TlImage *im) {
     return 1;
 }
 
+static int visit_contains(const TlVisitSet *vs, const TlImage *im) {
+    for (int i = 0; i < vs->count; i++)
+        if (vs->items[i] == im) return 1;
+    return 0;
+}
+
 /* ---- messages ---- */
 
 static void tl_log(const char *fmt, ...) {
@@ -264,20 +279,259 @@ int tl_host_init_split(TlHost *host, size_t bytes) {
     return 0;
 }
 
+#define TL_MAX_FREE_EXTENTS 512
+#define TL_MAX_RX_CACHE 128
+
+typedef struct { size_t off, len; } TlExtent;
+typedef struct { uint64_t vmaddr, span; uint8_t *rx; } TlRxSeg;
+struct TlRxEntry {
+    int in_use, evicted, refcount, nsegs;
+    dev_t dev;
+    ino_t ino;
+    struct timespec mt;
+    size_t sz;
+    TlRxSeg segs[TL_MAX_SEGS];
+};
+
+static TlExtent g_free_extents[TL_MAX_FREE_EXTENTS];
+static int g_nfree_extents;
+static uint8_t *g_arena_rx;
+static size_t g_arena_bump, g_arena_free_bytes;
+static TlRxEntry g_rx_cache[TL_MAX_RX_CACHE];
+
+static size_t tl_estimate_jit_need(const char *path);
+
+static int current_jit_mode(void) {
+    return g_code_alias == 1 ? 1 : g_data_inplace == 1 ? 2 : (g_code_alias == 0 && g_data_inplace == 0) ? 3 : 0;
+}
+
+static void sync_host_stats_locked(void) {
+    int mode = current_jit_mode();
+    atomic_store_explicit(&g_jit_mode_atomic, mode, memory_order_relaxed);
+    if (!g_host) return;
+    __atomic_store_n(&g_host->jit_mode, mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_host->loaded_images, atomic_load_explicit(&g_norder, memory_order_relaxed), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_host->tlv_images, atomic_load_explicit(&g_ntlv, memory_order_relaxed), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_host->rx_cache_entries, atomic_load_explicit(&g_nrx_cache, memory_order_relaxed), __ATOMIC_RELAXED);
+}
+int tl_jit_mode(void) { return atomic_load_explicit(&g_jit_mode_atomic, memory_order_relaxed); }
+int tl_loaded_images(void) { return atomic_load_explicit(&g_norder, memory_order_relaxed); }
+int tl_tlv_images(void) { return atomic_load_explicit(&g_ntlv, memory_order_relaxed); }
+int tl_rx_cache_entries(void) { return atomic_load_explicit(&g_nrx_cache, memory_order_relaxed); }
+
+static void arena_sync_host(void) {
+    if (!g_host) return;
+    size_t hu = __atomic_load_n(&g_host->used, __ATOMIC_RELAXED);
+    if (g_arena_rx == g_host->rx && !(hu == 0 && g_arena_bump > 0)) return;
+    g_arena_rx = g_host->rx; g_arena_bump = hu; g_nfree_extents = 0; g_arena_free_bytes = 0;
+    memset(g_rx_cache, 0, sizeof g_rx_cache);
+    atomic_store_explicit(&g_nrx_cache, 0, memory_order_relaxed);
+    sync_host_stats_locked();
+}
+static void region_update_used(void) {
+    if (g_host) __atomic_store_n(&g_host->used, g_arena_bump - g_arena_free_bytes, __ATOMIC_RELAXED);
+}
+
+static void region_free(uint8_t *p, size_t bytes) {
+    if (!g_host || !p || !bytes) return;
+    arena_sync_host();
+    bytes = (bytes + TL_PAGE - 1) & ~(TL_PAGE - 1);
+    if (p < g_host->rx) return;
+    size_t off = (size_t)(p - g_host->rx);
+    if (off > g_arena_bump || bytes > g_arena_bump - off) return;
+    int i = 0;
+    while (i < g_nfree_extents && g_free_extents[i].off < off) i++;
+    if ((i > 0 && g_free_extents[i - 1].off + g_free_extents[i - 1].len > off) ||
+        (i < g_nfree_extents && off + bytes > g_free_extents[i].off)) return;
+    int ml = i > 0 && g_free_extents[i - 1].off + g_free_extents[i - 1].len == off;
+    int mr = i < g_nfree_extents && off + bytes == g_free_extents[i].off;
+    if (ml && mr) {
+        g_free_extents[i - 1].len += bytes + g_free_extents[i].len;
+        memmove(&g_free_extents[i], &g_free_extents[i + 1], (size_t)(--g_nfree_extents - i) * sizeof *g_free_extents);
+    } else if (ml) g_free_extents[i - 1].len += bytes;
+    else if (mr) g_free_extents[i].off = off, g_free_extents[i].len += bytes;
+    else if (g_nfree_extents < TL_MAX_FREE_EXTENTS) {
+        memmove(&g_free_extents[i + 1], &g_free_extents[i], (size_t)(g_nfree_extents - i) * sizeof *g_free_extents);
+        g_free_extents[i] = (TlExtent){off, bytes};
+        g_nfree_extents++;
+    } else return;
+    g_arena_free_bytes += bytes;
+    if (g_nfree_extents > 0) {
+        TlExtent *last = &g_free_extents[g_nfree_extents - 1];
+        if (last->off + last->len == g_arena_bump) { g_arena_bump = last->off; g_arena_free_bytes -= last->len; g_nfree_extents--; }
+    }
+    region_update_used();
+}
+
 void tl_host_init_region(TlHost *host, void *rx, void *rw, size_t bytes) {
     host->rx = rx;
     host->rw_diff = (intptr_t)((uint8_t *)rw - (uint8_t *)rx);
     host->size = bytes;
     host->used = 0;
+    host->estimate_jit_need = tl_estimate_jit_need;
     tl_arm83_install_sigill_handler();
 }
 
 static uint8_t *region_take(size_t bytes) {
+    arena_sync_host();
     bytes = (bytes + TL_PAGE - 1) & ~(TL_PAGE - 1);
-    if (g_host->used + bytes > g_host->size) return NULL;
-    uint8_t *p = g_host->rx + g_host->used;
-    __atomic_store_n(&g_host->used, g_host->used + bytes, __ATOMIC_RELAXED);
+    int best = -1;
+    for (int i = 0; i < g_nfree_extents; i++)
+        if (g_free_extents[i].len >= bytes && (best < 0 || g_free_extents[i].len < g_free_extents[best].len)) best = i;
+    if (best >= 0) {
+        size_t off = g_free_extents[best].off;
+        if (g_free_extents[best].len == bytes)
+            memmove(&g_free_extents[best], &g_free_extents[best + 1], (size_t)(--g_nfree_extents - best) * sizeof *g_free_extents);
+        else g_free_extents[best].off += bytes, g_free_extents[best].len -= bytes;
+        g_arena_free_bytes -= bytes;
+        region_update_used();
+        return g_host->rx + off;
+    }
+    if (bytes > g_host->size || g_arena_bump > g_host->size - bytes) return NULL;
+    uint8_t *p = g_host->rx + g_arena_bump;
+    g_arena_bump += bytes;
+    region_update_used();
     return p;
+}
+
+static int is_ephemeral_path(const char *path) {
+    return g_host && g_host->ephemeral_prefix && g_host->ephemeral_prefix[0] && path &&
+           !strncmp(path, g_host->ephemeral_prefix, strlen(g_host->ephemeral_prefix));
+}
+
+static TlRxEntry *rx_cache_find_key_locked(dev_t dev, ino_t ino, struct timespec mt, size_t sz) {
+    for (int i = 0; i < TL_MAX_RX_CACHE; i++) {
+        TlRxEntry *e = &g_rx_cache[i];
+        if (e->in_use && !e->evicted && e->dev == dev && e->ino == ino &&
+            e->mt.tv_sec == mt.tv_sec && e->mt.tv_nsec == mt.tv_nsec && e->sz == sz) return e;
+    }
+    return NULL;
+}
+
+static TlRxEntry *rx_cache_find_locked(const TlImage *im) {
+    TlRxEntry *e = rx_cache_find_key_locked(im->file_dev, im->file_ino, im->file_mtimespec, im->maplen);
+    if (!e) return NULL;
+    int k = 0;
+    for (int i = 0; i < im->nsegs; i++) {
+        const TlSeg *g = &im->segs[i];
+        if (!g->vmsize || !(g->prot & VM_PROT_EXECUTE)) continue;
+        uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+        if (k >= e->nsegs || e->segs[k].vmaddr != g->vmaddr || e->segs[k].span != span) return NULL;
+        k++;
+    }
+    return k == e->nsegs ? e : NULL;
+}
+
+static void rx_cache_release_locked(TlRxEntry *e, int force_evict) {
+    if (!e || !e->in_use) return;
+    if (force_evict) e->evicted = 1;
+    if (e->refcount > 0) e->refcount--;
+    if (e->refcount == 0) {
+        for (int i = 0; i < e->nsegs; i++) region_free(e->segs[i].rx, (size_t)e->segs[i].span);
+        memset(e, 0, sizeof *e);
+        atomic_fetch_sub_explicit(&g_nrx_cache, 1, memory_order_relaxed);
+        sync_host_stats_locked();
+    }
+}
+
+static void rx_cache_insert_locked(TlImage *im) {
+    int nexec = 0;
+    for (int i = 0; i < im->nsegs; i++) if (im->rx_spans[i]) nexec++;
+    if (!nexec) return;
+    TlRxEntry *slot = NULL;
+    for (int i = 0; i < TL_MAX_RX_CACHE && !slot; i++) if (!g_rx_cache[i].in_use) slot = &g_rx_cache[i];
+    if (!slot) return;
+    *slot = (TlRxEntry){.in_use = 1, .refcount = 1, .dev = im->file_dev, .ino = im->file_ino, .mt = im->file_mtimespec, .sz = im->maplen};
+    for (int i = 0; i < im->nsegs; i++) {
+        if (!im->rx_spans[i]) continue;
+        slot->segs[slot->nsegs++] = (TlRxSeg){im->segs[i].vmaddr, im->rx_lens[i], im->rx_spans[i]};
+        im->rx_spans[i] = NULL;
+        im->rx_lens[i] = 0;
+    }
+    im->rx_cache = slot;
+    atomic_fetch_add_explicit(&g_nrx_cache, 1, memory_order_relaxed);
+    sync_host_stats_locked();
+}
+
+static size_t tl_estimate_jit_need(const char *path) {
+    char real[PATH_MAX];
+    struct stat st;
+    if (!path || !realpath(path, real) || stat(real, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return 1;
+    pthread_mutex_lock(&g_lock);
+    int aliased = (g_code_alias == 1);
+    int cached = aliased && !is_ephemeral_path(real) &&
+                 rx_cache_find_key_locked(st.st_dev, st.st_ino, st.st_mtimespec, (size_t)st.st_size) != NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (cached) return 0;
+    if (!aliased) return (size_t)st.st_size;
+    int fd = open(real, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return (size_t)st.st_size;
+    size_t exec_bytes = 0;
+    uint32_t magic = 0;
+    uint64_t off = 0;
+    if (pread(fd, &magic, 4, 0) == 4) {
+        if (magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+            struct fat_header fh;
+            int sw = (magic == FAT_CIGAM || magic == FAT_CIGAM_64), w = (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64);
+            magic = 0;
+            if (pread(fd, &fh, sizeof fh, 0) == sizeof fh) {
+                uint32_t n = sw ? OSSwapInt32(fh.nfat_arch) : fh.nfat_arch;
+                for (uint32_t i = 0; i < n && i < 32; i++) {
+                    struct fat_arch_64 a64; struct fat_arch a32;
+                    if (w ? pread(fd, &a64, sizeof a64, (off_t)(sizeof fh + i * sizeof a64)) != sizeof a64
+                          : pread(fd, &a32, sizeof a32, (off_t)(sizeof fh + i * sizeof a32)) != sizeof a32) break;
+                    uint32_t cpu = w ? (sw ? OSSwapInt32(a64.cputype) : a64.cputype) : (sw ? OSSwapInt32(a32.cputype) : a32.cputype);
+                    uint32_t sub = w ? (sw ? OSSwapInt32(a64.cpusubtype) : a64.cpusubtype) : (sw ? OSSwapInt32(a32.cpusubtype) : a32.cpusubtype);
+                    if (cpu == CPU_TYPE_ARM64 && (sub & ~CPU_SUBTYPE_MASK) <= CPU_SUBTYPE_ARM64_V8) {
+                        off = w ? (sw ? OSSwapInt64(a64.offset) : a64.offset) : (sw ? OSSwapInt32(a32.offset) : a32.offset);
+                        if (off > (uint64_t)st.st_size || pread(fd, &magic, 4, (off_t)off) != 4) magic = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        struct mach_header_64 mh;
+        int malformed = 0;
+        if (magic == MH_MAGIC_64) {
+            if (off > (uint64_t)st.st_size || (uint64_t)st.st_size - off < sizeof mh ||
+                pread(fd, &mh, sizeof mh, (off_t)off) != sizeof mh ||
+                !mh.ncmds || !mh.sizeofcmds || mh.sizeofcmds > (16u << 20) ||
+                (uint64_t)st.st_size - off - sizeof mh < mh.sizeofcmds) {
+                malformed = 1;
+            } else {
+                size_t total = mh.sizeofcmds;
+                uint8_t *cmds = malloc(total);
+                if (!cmds || pread(fd, cmds, total, (off_t)(off + sizeof mh)) != (ssize_t)total) {
+                    malformed = 1;
+                } else {
+                    size_t at = 0;
+                    for (uint32_t i = 0; i < mh.ncmds; i++) {
+                        size_t rem = total - at;
+                        if (rem < sizeof(struct load_command)) { malformed = 1; break; }
+                        struct load_command lc;
+                        memcpy(&lc, cmds + at, sizeof lc);
+                        if (lc.cmdsize < sizeof(lc) || lc.cmdsize > rem) { malformed = 1; break; }
+                        if (lc.cmd == LC_SEGMENT_64) {
+                            if (lc.cmdsize < sizeof(struct segment_command_64)) { malformed = 1; break; }
+                            struct segment_command_64 s;
+                            memcpy(&s, cmds + at, sizeof s);
+                            if (strncmp(s.segname, "__PAGEZERO", 16) && s.vmsize && (s.initprot & VM_PROT_EXECUTE)) {
+                                if (s.vmsize > SIZE_MAX - (TL_PAGE - 1)) { malformed = 1; break; }
+                                size_t span = ((size_t)s.vmsize + (TL_PAGE - 1)) & ~(size_t)(TL_PAGE - 1);
+                                if (span > SIZE_MAX - exec_bytes) { malformed = 1; break; }
+                                exec_bytes += span;
+                            }
+                        }
+                        at += lc.cmdsize;
+                    }
+                }
+                free(cmds);
+            }
+        }
+        if (malformed) { close(fd); return SIZE_MAX; }
+    }
+    close(fd);
+    return exec_bytes ? exec_bytes : (size_t)st.st_size;
 }
 
 /* Code for stubs the loader writes itself (missing symbols). */
@@ -287,6 +541,12 @@ static uint32_t *stub_alloc(size_t bytes) {
     if (!g_stub_page || g_stub_next + bytes > g_stub_end) {
         g_stub_page = region_take(TL_PAGE);
         if (!g_stub_page) return NULL;
+        if (g_tx_has_mark) {
+            if (g_tx_nstub_pages < (int)(sizeof g_tx_stub_pages / sizeof *g_tx_stub_pages))
+                g_tx_stub_pages[g_tx_nstub_pages++] = g_stub_page;
+            else
+                g_tx_stub_overflow = 1;
+        }
         g_stub_next = g_stub_page;
         g_stub_end = g_stub_page + TL_PAGE;
     }
@@ -533,8 +793,6 @@ static int parse(TlImage *im, char *err, size_t errlen) {
    ordinary memory, with its code pages mapped into it a second time (vm_remap of the region's pages, made
    read-and-execute) and its data between them as the file has it. Checked once, by running a function through
    such a mapping; TL_CODE_ALIAS=1 (a test switch) uses it from the start. */
-static int g_code_alias = -1; /* -1 not decided, 0 data over the region, 1 code aliases */
-
 #include <setjmp.h>
 #include <signal.h>
 static sigjmp_buf g_alias_jump;
@@ -563,10 +821,18 @@ static int alias_works(void) {
     static const uint32_t fn[2] = {0x528B4B40u, 0xD65F03C0u}; /* movz w0, #0x5a5a ; ret */
     uint8_t *rx = region_take(TL_PAGE);
     uint8_t *dst = mmap(NULL, TL_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (!rx || dst == MAP_FAILED) return 0;
+    if (!rx || dst == MAP_FAILED) {
+        if (rx) region_free(rx, TL_PAGE);
+        if (dst != MAP_FAILED) munmap(dst, TL_PAGE);
+        return 0;
+    }
     code_write(rx, fn, sizeof fn);
     code_finish(rx, sizeof fn);
-    if (alias_code(dst, rx, TL_PAGE)) return 0;
+    if (alias_code(dst, rx, TL_PAGE)) {
+        munmap(dst, TL_PAGE);
+        region_free(rx, TL_PAGE);
+        return 0;
+    }
     struct sigaction sa, ob, os, oi;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = alias_fault;
@@ -577,6 +843,8 @@ static int alias_works(void) {
     if (!sigsetjmp(g_alias_jump, 1)) ok = ((int (*)(void))(void *)dst)() == 0x5a5a;
     g_alias_probing = 0;
     sigaction(SIGBUS, &ob, NULL), sigaction(SIGSEGV, &os, NULL), sigaction(SIGILL, &oi, NULL);
+    munmap(dst, TL_PAGE);
+    region_free(rx, TL_PAGE);
     tl_log("code alias test: %s", ok ? "runs" : "faults");
     return ok;
 }
@@ -584,7 +852,6 @@ static int alias_works(void) {
 /* The other way when the region's pages cannot be replaced: leave the data in the region, at its place after the
    code, and make just those pages writable and not executable (vm_protect read-write). Checked once on a page of
    the region: made read-write, written and read back. */
-static int g_data_inplace = -1;
 static int inplace_writable(uint8_t *p, size_t bytes) {
     kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)p, bytes, FALSE, VM_PROT_READ | VM_PROT_WRITE);
     if (kr != KERN_SUCCESS) { tl_log("data in place: vm_protect rw- %s", mach_error_string(kr)); errno = EPERM; return -1; }
@@ -592,7 +859,11 @@ static int inplace_writable(uint8_t *p, size_t bytes) {
 }
 static int inplace_works(void) {
     uint8_t *p = region_take(TL_PAGE);
-    if (!p || inplace_writable(p, TL_PAGE)) return 0;
+    if (!p) return 0;
+    if (inplace_writable(p, TL_PAGE)) {
+        region_free(p, TL_PAGE);
+        return 0;
+    }
     struct sigaction sa, ob, os;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = alias_fault;
@@ -607,6 +878,8 @@ static int inplace_works(void) {
     }
     g_alias_probing = 0;
     sigaction(SIGBUS, &ob, NULL), sigaction(SIGSEGV, &os, NULL);
+    if (vm_protect(mach_task_self(), (vm_address_t)p, TL_PAGE, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS)
+        region_free(p, TL_PAGE);
     tl_log("data in place test: %s", ok ? "writable" : "faults");
     return ok;
 }
@@ -652,6 +925,12 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
     im->base = base;
     im->slide = (int64_t)((uint64_t)base - im->vmmin);
     im->mapped_mode = 1;
+    TlRxEntry *hit = !im->ephemeral ? rx_cache_find_locked(im) : NULL;
+    if (hit) {
+        hit->refcount++;
+        im->rx_cache = hit;
+    }
+    int rx_idx = 0;
     for (int i = 0; i < im->nsegs; i++) {
         TlSeg *g = &im->segs[i];
         if (!g->vmsize) continue;
@@ -660,12 +939,19 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
         uint64_t copy = g->filesize < g->vmsize ? g->filesize : g->vmsize;
         if (g->fileoff + copy > im->slicelen) { set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name); return -1; }
         if (g->prot & VM_PROT_EXECUTE) {
-            uint8_t *rx = region_take(span);
-            if (!rx) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
-            code_write(rx, im->slice + g->fileoff, copy);
-            if (span > copy) memset(rx + g_host->rw_diff + copy, 0, (size_t)(span - copy));
-            rewrite_exec_segment_arm83(im, g, rx, copy);
-            code_finish(rx, span);
+            uint8_t *rx;
+            if (hit) {
+                rx = hit->segs[rx_idx++].rx;
+            } else {
+                rx = region_take(span);
+                if (!rx) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
+                im->rx_spans[i] = rx;
+                im->rx_lens[i] = (size_t)span;
+                code_write(rx, im->slice + g->fileoff, copy);
+                if (span > copy) memset(rx + g_host->rw_diff + copy, 0, (size_t)(span - copy));
+                rewrite_exec_segment_arm83(im, g, rx, copy);
+                code_finish(rx, span);
+            }
             if (alias_code(dst, rx, span)) { set_err(err, errlen, "%s: cannot map code segment %s", im->path, g->name); return -1; }
         } else {
             void *p = mmap(dst, span, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -673,6 +959,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
             memcpy(dst, im->slice + g->fileoff, copy);
         }
     }
+    if (!hit && !im->ephemeral) rx_cache_insert_locked(im);
     im->mapped_mode = 1;
     return 0;
 }
@@ -708,26 +995,31 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
             /* Ordinary memory in place of these pages of the region, at the file's distance from the code. */
             void *p = mmap(dst, span, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
             if (p != dst && g_code_alias < 0 && g_data_inplace < 0 && (errno == EPERM || errno == EACCES)) {
-                /* The region's pages cannot be replaced here (iOS 26's debugger-made JIT region): the data stays in
-                   the region with its pages made writable, if the system allows that; else code aliases, if code
-                   runs through them. This segment (and the rest of this image) again that way. */
-                tl_log("data over the executable region refused (%s): trying data in place", strerror(errno));
+                tl_log("data over the executable region refused (%s): trying code aliases", strerror(errno));
+                g_code_alias = alias_works() ? 1 : 0;
+                if (g_code_alias == 1) {
+                    g_data_inplace = 0;
+                    region_free(base, im->vmsize);
+                    im->base = NULL;
+                    im->mapped_mode = 0;
+                    sync_host_stats_locked();
+                    return map_segments_aliased(im, err, errlen);
+                }
+                tl_log("trying data in place");
                 g_data_inplace = inplace_works() ? 1 : 0;
                 if (g_data_inplace == 1) {
-                    g_code_alias = 0;
                     im->mapped_mode = 2;
+                    sync_host_stats_locked();
                     i--;
                     continue;
                 }
-                tl_log("trying code aliases");
-                g_code_alias = alias_works() ? 1 : 0;
-                if (g_code_alias == 1) return map_segments_aliased(im, err, errlen);
                 errno = EPERM;
             }
             if (p != dst) { set_err(err, errlen, "%s: cannot place segment %s (%s)", im->path, g->name, strerror(errno)); return -1; }
             if (g_code_alias < 0) g_code_alias = 0;
             if (g_data_inplace < 0) g_data_inplace = 0;
             im->mapped_mode = 3;
+            sync_host_stats_locked();
             memcpy(dst, im->slice + g->fileoff, copy);
         }
     }
@@ -736,6 +1028,8 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
 
 static void probe_jit_modes_locked(void) {
     if (!g_host || !g_host->rx || g_host->size < TL_PAGE) return;
+    arena_sync_host();
+    if (!g_host->estimate_jit_need) g_host->estimate_jit_need = tl_estimate_jit_need;
     if (g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works() ? 1 : 0;
     if (g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works() ? 1 : 0;
     if (g_code_alias < 0 && g_data_inplace < 0) {
@@ -746,18 +1040,21 @@ static void probe_jit_modes_locked(void) {
             g_code_alias = 0;
             g_data_inplace = 0;
         } else if (errno == EPERM || errno == EACCES) {
-            tl_log("data over the executable region refused (%s): trying data in place", strerror(errno));
-            g_data_inplace = inplace_works() ? 1 : 0;
-            if (g_data_inplace != 1) {
-                tl_log("trying code aliases");
-                g_code_alias = alias_works() ? 1 : 0;
+            region_free(p, TL_PAGE);
+            tl_log("data over the executable region refused (%s): trying code aliases", strerror(errno));
+            g_code_alias = alias_works() ? 1 : 0;
+            if (g_code_alias != 1) {
+                tl_log("trying data in place");
+                g_data_inplace = inplace_works() ? 1 : 0;
             }
         } else {
+            region_free(p, TL_PAGE);
             return;
         }
     }
     if (g_code_alias < 0) g_code_alias = 0;
     if (g_data_inplace < 0) g_data_inplace = 0;
+    sync_host_stats_locked();
 }
 
 void tl_probe_jit_modes(TlHost *host) {
@@ -2892,12 +3189,12 @@ typedef struct TlvDesc {
 extern void *tl_tlv_get_addr(TlvDesc *d); /* tl_tlv.S */
 
 static TlImage *g_tlv_images[512];
-static int g_ntlv;
 
 void *tl_tlv_instantiate(TlvDesc *d) {
     pthread_rwlock_rdlock(&g_reg_lock);
     TlImage *im = NULL;
-    for (int i = 0; i < g_ntlv; i++)
+    int ntlv = atomic_load_explicit(&g_ntlv, memory_order_relaxed);
+    for (int i = 0; i < ntlv; i++)
         if ((uint64_t)g_tlv_images[i]->tlv_key == d->key) { im = g_tlv_images[i]; break; }
     if (!im) {
         pthread_rwlock_unlock(&g_reg_lock);
@@ -2934,14 +3231,17 @@ static int setup_tlv(TlImage *im, char *err, size_t errlen) {
     if (!descs) return 0;
     if (lo == UINT64_MAX) lo = hi = init_hi = 0;
     im->tlv_start = lo, im->tlv_size = hi - lo, im->tlv_init_size = init_hi > lo ? init_hi - lo : 0;
-    if (g_ntlv >= (int)(sizeof g_tlv_images / sizeof *g_tlv_images)) {
+    int ntlv = atomic_load_explicit(&g_ntlv, memory_order_relaxed);
+    if (ntlv >= (int)(sizeof g_tlv_images / sizeof *g_tlv_images)) {
         set_err(err, errlen, "too many images with thread-local variables");
         return -1;
     }
     if (pthread_key_create(&im->tlv_key, free)) { set_err(err, errlen, "%s: no thread-local key", im->path); return -1; }
     pthread_rwlock_wrlock(&g_reg_lock);
-    g_tlv_images[g_ntlv++] = im;
+    g_tlv_images[ntlv] = im;
+    atomic_store_explicit(&g_ntlv, ntlv + 1, memory_order_relaxed);
     pthread_rwlock_unlock(&g_reg_lock);
+    sync_host_stats_locked();
     for (uint64_t i = 0; i < ndescs; i++) {
         descs[i].thunk = (void *)&tl_tlv_get_addr;
         descs[i].key = im->tlv_key;
@@ -3290,19 +3590,51 @@ static void unlink_image_reg_locked(TlImage *old) {
     }
 }
 
+static int image_file_matches(const TlImage *im);
+static int is_pending_image(const TlImage *im);
+static void detach_and_release_batch(TlImage **cands, int n);
+
 static void remove_tlv_image_reg_locked(TlImage *old) {
-    for (int i = 0; i < g_ntlv; i++) {
+    int ntlv = atomic_load_explicit(&g_ntlv, memory_order_relaxed);
+    for (int i = 0; i < ntlv; i++) {
         if (g_tlv_images[i] == old) {
             pthread_key_delete(old->tlv_key);
-            memmove(&g_tlv_images[i], &g_tlv_images[i + 1], (size_t)(g_ntlv - i - 1) * sizeof *g_tlv_images);
-            g_ntlv--;
+            memmove(&g_tlv_images[i], &g_tlv_images[i + 1], (size_t)(ntlv - i - 1) * sizeof *g_tlv_images);
+            atomic_store_explicit(&g_ntlv, ntlv - 1, memory_order_relaxed);
             break;
         }
     }
 }
 
+static int release_image_jit_locked(TlImage *im, int is_rollback) {
+    if (!im || !im->base || im->mapped_mode == 0) return 1;
+    int ok = 1;
+    if (im->mapped_mode == 1) {
+        munmap(im->base, im->vmsize);
+        if (im->rx_cache) {
+            rx_cache_release_locked(im->rx_cache, is_rollback ? (im->rx_cache->refcount <= 1) : !image_file_matches(im));
+            im->rx_cache = NULL;
+        }
+        for (int i = 0; i < im->nsegs; i++) if (im->rx_spans[i]) {
+            region_free(im->rx_spans[i], im->rx_lens[i]);
+            im->rx_spans[i] = NULL; im->rx_lens[i] = 0;
+        }
+    } else if (im->mapped_mode == 2) {
+        for (int s = 0; s < im->nsegs; s++) {
+            TlSeg *g = &im->segs[s];
+            if (!g->vmsize || (g->prot & VM_PROT_EXECUTE)) continue;
+            uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
+            if (vm_protect(mach_task_self(), (vm_address_t)(g->vmaddr + im->slide), (vm_size_t)span, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) { ok = 0; break; }
+        }
+        if (ok) region_free(im->base, im->vmsize);
+    } else ok = 0;
+    im->base = NULL; im->mapped_mode = 0;
+    return ok;
+}
+
 static void release_image_resources(TlImage *old) {
     if (!old) return;
+    if (old->base && old->mapped_mode) (void)release_image_jit_locked(old, 0);
     for (int i = 0; i < old->nsegs; i++) {
         free(old->clean_segs[i]);
         old->clean_segs[i] = NULL;
@@ -3332,9 +3664,16 @@ static void reap_retired_locked(void) {
         release_image_resources(list);
         list = next;
     }
+    sync_host_stats_locked();
 }
 
 void tl_quiesce_reap(void) { tl_quiesce_reap_ns(0); }
+
+static void mark_reachable_rec(TlImage *cur, TlVisitSet *vs) {
+    if (!cur || !visit_mark(vs, cur)) return;
+    for (int i = 0; i < cur->ndeps; i++)
+        if (cur->deps[i].tl) mark_reachable_rec(cur->deps[i].tl, vs);
+}
 
 void tl_quiesce_reap_ns(int ns) {
     if ((unsigned)ns >= TL_MAX_NS) return;
@@ -3343,7 +3682,45 @@ void tl_quiesce_reap_ns(int ns) {
     g_active_exec_ns[ns] = NULL;
     g_nactive_dlopen[ns] = 0;
     pthread_rwlock_unlock(&g_reg_lock);
+    TlVisitSet evict, keep;
+    visit_init(&evict);
+    visit_init(&keep);
+    for (TlImage *im = g_images; im; im = im->next)
+        if (im->ns == ns && im->ephemeral && !is_pending_image(im) && !image_is_pinned_active(im))
+            (void)visit_mark(&evict, im);
+    for (int changed = 1; changed && !evict.overflow; ) {
+        changed = 0;
+        for (TlImage *im = g_images; im; im = im->next) {
+            if (im->ns != ns || visit_contains(&evict, im) || is_pending_image(im) || image_is_pinned_active(im))
+                continue;
+            for (int d = 0; d < im->ndeps; d++) {
+                if (im->deps[d].tl && visit_contains(&evict, im->deps[d].tl)) {
+                    (void)visit_mark(&evict, im);
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (evict.count > 0) {
+        for (int k = 0; k < TL_MAX_NS; k++) {
+            mark_reachable_rec(g_active_exec_ns[k], &keep);
+            for (int i = 0; i < g_nactive_dlopen[k]; i++) mark_reachable_rec(g_active_dlopen_ns[k][i], &keep);
+        }
+        for (int i = 0; i < g_npending; i++) mark_reachable_rec(g_pending[i], &keep);
+        for (TlImage *im = g_images; im; im = im->next)
+            if (!visit_contains(&evict, im)) mark_reachable_rec(im, &keep);
+        if (!keep.overflow) {
+            int out = 0;
+            for (int i = 0; i < evict.count; i++)
+                if (!visit_contains(&keep, evict.items[i])) evict.items[out++] = evict.items[i];
+            if (out > 0) detach_and_release_batch(evict.items, out);
+        }
+    }
+    visit_free(&keep);
+    visit_free(&evict);
     reap_retired_locked();
+    sync_host_stats_locked();
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -3357,7 +3734,7 @@ static void detach_and_release_batch(TlImage **cands, int n) {
     pthread_rwlock_wrlock(&g_reg_lock);
     for (int i = 0; i < n; i++) unlink_image_reg_locked(cands[i]);
     pthread_rwlock_unlock(&g_reg_lock);
-    if (!keep) return; /* fail closed on OOM: leave detached rather than risk UAF */
+    if (!keep) { sync_host_stats_locked(); return; } /* fail closed on OOM: leave detached rather than risk UAF */
     for (int i = 0; i < n; i++) {
         keep[i] = (cands[i] && image_is_referenced(cands[i])) ? 1 : 0;
     }
@@ -3370,7 +3747,7 @@ static void detach_and_release_batch(TlImage **cands, int n) {
                 } else {
                     cands[i]->retired_next = g_retired_images;
                     g_retired_images = cands[i];
-                    g_nretired++;
+                    if (!cands[i]->ephemeral) g_nretired++;
                 }
             }
         }
@@ -3385,6 +3762,7 @@ static void detach_and_release_batch(TlImage **cands, int n) {
         }
     }
     if (keep != keep_inline) free(keep);
+    sync_host_stats_locked();
 }
 
 static int image_file_matches(const TlImage *im) {
@@ -3506,6 +3884,10 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
                 return NULL;
             }
         }
+        for (int i = 0; i < to_evict.count; i++) {
+            if (to_evict.items[i]->rx_cache && !image_file_matches(to_evict.items[i]))
+                to_evict.items[i]->rx_cache->evicted = 1;
+        }
         detach_and_release_batch(to_evict.items, to_evict.count);
         visit_free(&vs_d);
         visit_free(&to_evict);
@@ -3526,6 +3908,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     im->ns = g_loading_ns;
     im->path = strdup(path);
     im->dir = strdup(path);
+    im->ephemeral = is_ephemeral_path(path);
     if (!im->path || !im->dir) {
         set_err(err, errlen, "out of memory duplicating path %s", path);
         free(im->path);
@@ -3646,6 +4029,8 @@ static void rollback_pending_locked(void) {
     if (n <= 0) {
         g_pending_main = NULL;
         g_tx_has_mark = 0;
+        g_tx_nstub_pages = 0;
+        g_tx_stub_overflow = 0;
         return;
     }
     TlImage *batch[512];
@@ -3654,46 +4039,46 @@ static void rollback_pending_locked(void) {
     g_npending = 0;
     g_pending_main = NULL;
 
-    /* Reclaim JIT arena reservation if every mapped segment in this failed transaction can be cleanly restored. */
-    int can_rewind = g_tx_has_mark && quiescent_locked() &&
+    int q = quiescent_locked();
+    int can_rewind = g_tx_has_mark && q &&
                      g_data_inplace == g_tx_mark.saved_inplace &&
                      g_code_alias == g_tx_mark.saved_alias;
     for (int i = 0; i < n; i++) {
         TlImage *im = batch[i];
         if (!im || !im->base || im->mapped_mode == 0) continue;
-        if (im->mapped_mode == 1) {
-            if (quiescent_locked()) {
-                munmap(im->base, im->vmsize);
-                im->base = NULL;
-            } else {
-                can_rewind = 0;
-            }
-        } else if (im->mapped_mode == 2) {
-            if (can_rewind) {
-                for (int s = 0; s < im->nsegs; s++) {
-                    TlSeg *g = &im->segs[s];
-                    if (!g->vmsize || (g->prot & VM_PROT_EXECUTE)) continue;
-                    uint64_t span = (g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1);
-                    vm_address_t dst = (vm_address_t)(g->vmaddr + im->slide);
-                    if (vm_protect(mach_task_self(), dst, (vm_size_t)span, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
-                        can_rewind = 0;
-                        break;
-                    }
-                }
-            }
+        if (q || !im->in_registry) {
+            if (!release_image_jit_locked(im, 1)) can_rewind = 0;
         } else {
+            if (im->rx_cache && im->rx_cache->refcount <= 1) im->rx_cache->evicted = 1;
             can_rewind = 0;
         }
     }
     rollback_batch(batch, n);
-    if (can_rewind && g_host) {
-        __atomic_store_n(&g_host->used, g_tx_mark.used, __ATOMIC_RELAXED);
+    if (can_rewind && g_host && !g_tx_stub_overflow) {
+        for (int i = 0; i < g_tx_nstub_pages; i++) region_free(g_tx_stub_pages[i], TL_PAGE);
         g_stub_page = g_tx_mark.stub_page;
         g_stub_end = g_tx_mark.stub_end;
         g_stub_next = g_tx_mark.stub_next;
         g_nmissing = g_tx_mark.nmissing;
     }
+    g_tx_nstub_pages = 0;
+    g_tx_stub_overflow = 0;
     g_tx_has_mark = 0;
+    sync_host_stats_locked();
+}
+
+static size_t image_jit_need_locked(const TlImage *im) {
+    if (g_code_alias == 1) {
+        if (!im->ephemeral && rx_cache_find_locked(im)) return 0;
+        size_t need = 0;
+        for (int i = 0; i < im->nsegs; i++) {
+            const TlSeg *g = &im->segs[i];
+            if (g->vmsize && (g->prot & VM_PROT_EXECUTE))
+                need += (size_t)((g->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+        }
+        return need;
+    }
+    return (size_t)((im->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
 }
 
 typedef struct TlLoadTx {
@@ -3762,9 +4147,10 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         return NULL;
     }
     /* Verify JIT arena capacity before mapping any image in the batch. */
+    arena_sync_host();
     size_t total_jit_need = 0;
     for (int i = 0; i < n; i++) {
-        size_t need = (size_t)((batch[i]->vmsize + TL_PAGE - 1) & ~(TL_PAGE - 1));
+        size_t need = image_jit_need_locked(batch[i]);
         if (need > g_host->size || total_jit_need > g_host->size - need) {
             set_err(err, errlen, "%s: the executable region is full", batch[i]->path);
             rollback_pending_locked();
@@ -3772,7 +4158,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         }
         total_jit_need += need;
     }
-    if (total_jit_need > g_host->size - g_host->used) {
+    size_t cur_used = __atomic_load_n(&g_host->used, __ATOMIC_RELAXED);
+    if (total_jit_need > g_host->size - cur_used) {
         set_err(err, errlen, "%s: the executable region is full", exe->path);
         rollback_pending_locked();
         return NULL;
@@ -3852,7 +4239,6 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
 
     /* Phase 2: Map segments into JIT arena, publish, fixup, setup TLV, capture clean snapshots, and commit. */
     g_tx_mark = (TlArenaMark){
-        .used = g_host->used,
         .stub_page = g_stub_page,
         .stub_end = g_stub_end,
         .stub_next = g_stub_next,
@@ -3860,10 +4246,12 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         .saved_inplace = g_data_inplace,
         .saved_alias = g_code_alias,
     };
+    g_tx_nstub_pages = 0;
+    g_tx_stub_overflow = 0;
     g_tx_has_mark = 1;
 
-    if (n && g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works();
-    if (n && g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works();
+    if (n && g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works() ? 1 : 0;
+    if (n && g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works() ? 1 : 0;
     for (int i = 0; i < n; i++) {
         if (map_segments(batch[i], err, errlen)) {
             visit_free(init_order);
@@ -3886,6 +4274,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
             g_order[g_norder++] = im;
         }
         pthread_rwlock_unlock(&g_reg_lock);
+        sync_host_stats_locked();
     }
     for (int i = 0; i < n; i++) {
         if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) {
@@ -3958,6 +4347,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     pthread_rwlock_unlock(&g_reg_lock);
     g_npending = 0;
     g_pending_main = NULL;
+    g_tx_nstub_pages = 0;
+    g_tx_stub_overflow = 0;
     g_tx_has_mark = 0;
     *run_init_out = !defer;
     return exe;

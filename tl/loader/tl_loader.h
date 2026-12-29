@@ -78,6 +78,9 @@ typedef struct TlHost {
     char ***(*environ_ptr)(void);
     /* Optional fail-closed callback invoked when a guest calls a missing-symbol stub. */
     void (*on_missing_call)(const char *symbol);
+    const char *ephemeral_prefix;
+    int jit_mode, loaded_images, tlv_images, rx_cache_entries;
+    size_t (*estimate_jit_need)(const char *path);
 } TlHost;
 
 /* A region shaped like iOS's (an RX mapping plus an RW alias of the same
@@ -149,6 +152,10 @@ void *tl_image_symbol(TlImage *image, const char *symbol);
 /* Symbols that were missing and bound to the reporting stub. */
 int tl_missing_count(void);
 const char *tl_missing_name(int index);
+int tl_jit_mode(void);
+int tl_loaded_images(void);
+int tl_tlv_images(void);
+int tl_rx_cache_entries(void);
 
 /* The usual TlHost.map_install_name on iOS: a macOS framework path to iOS's
    (no Versions/X; Mac Catalyst's /System/iOSSupport copies to the originals),

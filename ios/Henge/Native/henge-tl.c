@@ -307,6 +307,7 @@ typedef struct CiSlot {
     unsigned rand_seed;
     mode_t umask;
     _Atomic unsigned cwd_gen;
+    void (*new_handler)(void);
 } CiSlot;
 
 static CiSlot g_ci_slots[CI_MAX_SLOTS];
@@ -2002,8 +2003,32 @@ static int guest_pthread_detach(pthread_t thread) {
     return pthread_detach(thread);
 }
 
+static void (*guest_set_new_handler(void (*handler)(void)))(void) {
+    CiSlot *s = CI_SLOT();
+    if (!s) return NULL;
+    pthread_mutex_lock(&s->mu);
+    void (*prev)(void) = s->new_handler;
+    s->new_handler = handler;
+    pthread_mutex_unlock(&s->mu);
+    return prev;
+}
+static kern_return_t guest_task_set_exception_ports(mach_port_t t, unsigned m, mach_port_t p, int b, int f) {
+    (void)t; (void)m; (void)p; (void)b; (void)f; return KERN_SUCCESS;
+}
+static kern_return_t guest_task_get_exception_ports(mach_port_t t, unsigned m, unsigned *ms, mach_msg_type_number_t *c, mach_port_t *p, int *b, int *f) {
+    (void)t; (void)m; (void)ms; (void)p; (void)b; (void)f; if (c) *c = 0; return KERN_SUCCESS;
+}
+static unsigned guest_alarm(unsigned s) { (void)s; return 0; }
+static int guest_setrlimit(int r, const void *p) { (void)r; (void)p; return 0; }
+static int guest_sigprocmask(int how, const sigset_t *set, sigset_t *oset) {
+    int r = pthread_sigmask(how, set, oset); return r ? (errno = r, -1) : 0;
+}
+static int guest_setpriority(int w, unsigned id, int p) { (void)w; (void)id; (void)p; return 0; }
+static pid_t guest_setsid(void) { errno = EPERM; return -1; }
+
 static void *ci_shim_lookup(const char *install_name, const char *symbol) {
     if (!strcmp(symbol, "__ZSt9terminatev")) return (void *)guest_abort;
+    if (!strcmp(symbol, "__ZSt15set_new_handlerPFvvE")) return (void *)guest_set_new_handler;
     if (!ci_is_libsystem(install_name)) return NULL;
     CiSlot *s = ci_slot_of_ns(tl_loading_ns());
     if (!s) s = tls_ci_slot;
@@ -2022,7 +2047,9 @@ static void *ci_shim_lookup(const char *install_name, const char *symbol) {
         CI_SHIM(pthread_create), {"_pthread_create_from_mach_thread", (void *)guest_pthread_create},
         {"_pthread_create_suspended_np", (void *)guest_pthread_create_refused}, CI_SHIM(pthread_detach),
         CI_SHIM(pthread_key_create), CI_SHIM(pthread_key_delete), CI_SHIM(pthread_atfork),
-        CI_SHIM(sigaction), CI_SHIM(signal), {"_bsd_signal", (void *)guest_signal}, CI_SHIM(raise),
+        CI_SHIM(sigaction), CI_SHIM(signal), {"_bsd_signal", (void *)guest_signal}, CI_SHIM(sigprocmask), CI_SHIM(raise),
+        CI_SHIM(alarm), CI_SHIM(setrlimit), CI_SHIM(setpriority), CI_SHIM(setsid),
+        CI_SHIM(task_set_exception_ports), CI_SHIM(task_get_exception_ports),
         CI_SHIM(pthread_kill), CI_SHIM(kill), CI_SHIM(killpg), CI_SHIM(abort),
         {"___assert_rtn", (void *)guest_assert_rtn}, {"__assert", (void *)guest_assert_legacy},
         {"___eprintf", (void *)guest_eprintf}, {"___stack_chk_fail", (void *)guest_stack_chk_fail},
@@ -2114,7 +2141,6 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
     }
     static const char *const blocked_exact[] = {
         "_lio_listio",
-        "_task_set_exception_ports",
         "_task_swap_exception_ports",
         "_thread_set_exception_ports",
         "_thread_swap_exception_ports",
@@ -2132,7 +2158,6 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_terminate_with_payload",
         "_err_set_exit",
         "_err_set_exit_b",
-        "_alarm",
         "_ualarm",
         "_setitimer",
         "_malloc_logger",
@@ -2142,7 +2167,6 @@ static int ci_host_lacks(const char *install_name, const char *symbol) {
         "_syscall_logger",
         "__ZSt13set_terminatePFvvE",
         "__ZSt14set_unexpectedPFvvE",
-        "__ZSt15set_new_handlerPFvvE",
     };
     for (size_t i = 0; i < sizeof blocked_exact / sizeof *blocked_exact; i++) {
         if (!strcmp(symbol, blocked_exact[i])) return 1;
@@ -2245,17 +2269,16 @@ static pthread_cond_t g_ci_slot_cond = PTHREAD_COND_INITIALIZER;
 static unsigned g_ci_slot_mask = 0;
 static int g_ci_cold_loads = 0;
 static TlHost g_ci_host;
-static int g_ci_host_init = 0;
-static _Atomic size_t g_ci_jit_used = 0;
+static _Atomic int g_ci_host_ready = 0;
 static _Atomic size_t g_ci_jit_total = 0;
 static _Atomic int g_ci_jobs_run = 0;
 static _Atomic int g_ci_active_slots = 0;
 static _Atomic int g_ci_wedged = 0;
 #define CI_WEDGED "CI worker is wedged after an earlier timed-out or orphaned guest thread; relaunch iDream."
 
-size_t henge_tl_ci_jit_used(void) {
-    return atomic_load(&g_ci_jit_used);
-}
+static int ci_host_ready(void) { return atomic_load_explicit(&g_ci_host_ready, memory_order_acquire); }
+
+size_t henge_tl_ci_jit_used(void) { return ci_host_ready() ? __atomic_load_n(&g_ci_host.used, __ATOMIC_RELAXED) : 0; }
 
 size_t henge_tl_ci_jit_total(void) {
     size_t s = atomic_load(&g_ci_jit_total);
@@ -2282,6 +2305,10 @@ const char *henge_tl_ci_jit_owner_name(void) {
     }
 }
 
+int henge_tl_ci_jit_mode(void) { return ci_host_ready() ? __atomic_load_n(&g_ci_host.jit_mode, __ATOMIC_RELAXED) : 0; }
+int henge_tl_ci_loaded_images(void) { return ci_host_ready() ? __atomic_load_n(&g_ci_host.loaded_images, __ATOMIC_RELAXED) : 0; }
+int henge_tl_ci_tlv_images(void) { return ci_host_ready() ? __atomic_load_n(&g_ci_host.tlv_images, __ATOMIC_RELAXED) : 0; }
+int henge_tl_ci_rx_cache_entries(void) { return ci_host_ready() ? __atomic_load_n(&g_ci_host.rx_cache_entries, __ATOMIC_RELAXED) : 0; }
 int henge_tl_ci_jobs_run(void) { return atomic_load(&g_ci_jobs_run); }
 uint64_t henge_tl_ci_keys_reclaimed(void) { return atomic_load(&g_ci_keys_reclaimed); }
 int henge_tl_ci_in_flight(void) { return atomic_load(&g_ci_active_slots); }
@@ -2463,11 +2490,13 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
         pthread_mutex_init(&g_ci_slots[i].mu, NULL);
         pthread_cond_init(&g_ci_slots[i].cond, NULL);
     }
+    static char g_ci_jobs_prefix[PATH_MAX];
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s/Documents/CI", home ? home : "");
     if (!realpath(root, g_ci_root)) g_ci_root[0] = '\0';
-    memset(&g_ci_host, 0, sizeof g_ci_host);
     tl_host_init_region(&g_ci_host, jit->rx_addr, jit->rw_addr, jit->size);
+    if (g_ci_root[0] && snprintf(g_ci_jobs_prefix, sizeof g_ci_jobs_prefix, "%s/jobs/", g_ci_root) < (int)sizeof g_ci_jobs_prefix)
+        g_ci_host.ephemeral_prefix = g_ci_jobs_prefix;
     g_ci_host.map_install_name = tl_ios_map_install_name;
     g_ci_host.shim_lookup = ci_shim_lookup;
     g_ci_host.host_lacks = ci_host_lacks;
@@ -2493,7 +2522,8 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
     atomic_store(&g_ci_jit_total, g_ci_host.size);
     atomic_store(&henge_tl_ran, 1);
     henge_tl_mark_ran();
-    return g_ci_host_init = 1;
+    atomic_store_explicit(&g_ci_host_ready, 1, memory_order_release);
+    return 1;
 }
 
 /* A free slot (one that already has the program loaded, if any), waiting while there is none; NULL with a reason in rc and err. */
@@ -2513,7 +2543,7 @@ static CiSlot *ci_slot_acquire(HengeDualMapping *jit, const char *path, int (*st
     }
     if (atomic_load(&g_ci_wedged)) {
         snprintf(err, errlen, "%s", CI_WEDGED);
-    } else if (g_ci_host_init || ci_init_host(jit, err, errlen)) {
+    } else if (atomic_load_explicit(&g_ci_host_ready, memory_order_relaxed) || ci_init_host(jit, err, errlen)) {
         int pick = __builtin_ctz(~g_ci_slot_mask);
         for (int i = 0; i < CI_MAX_SLOTS; i++) {
             if ((g_ci_slot_mask >> i & 1) || !tl_image_is_cached_ns(path, i + 1)) continue;
@@ -2551,8 +2581,15 @@ static TlImage *ci_load(const char *path, int ns, int *cold, char *err, size_t e
     used = ci_arena_used();
     *cold = !tl_image_is_cached_ns(path, ns);
     if (*cold) {
-        reserve = 16u << 20;
-        if (stat(path, &st) == 0 && st.st_size > 0 && (size_t)st.st_size + (8u << 20) > reserve) reserve = (size_t)st.st_size + (8u << 20);
+        if (__atomic_load_n(&g_ci_host.jit_mode, __ATOMIC_RELAXED) == 1 && g_ci_host.estimate_jit_need) {
+            size_t est = g_ci_host.estimate_jit_need(path);
+            reserve = est ? (est > SIZE_MAX - (8u << 20) ? SIZE_MAX : est + (8u << 20)) : 0;
+            if (reserve > 0 && reserve < (16u << 20)) reserve = 16u << 20;
+        } else {
+            reserve = 16u << 20;
+            if (stat(path, &st) == 0 && st.st_size > 0 && (size_t)st.st_size + (8u << 20) > reserve)
+                reserve = (size_t)st.st_size + (8u << 20);
+        }
     }
     if (g_ci_host.size < used || g_ci_host.size - used < reserve) {
         snprintf(err, errlen, "JIT arena remaining (%zu MiB) is below admission reserve (%zu MiB) for new binary; relaunch iDream.",
@@ -2562,7 +2599,6 @@ static TlImage *ci_load(const char *path, int ns, int *cold, char *err, size_t e
     } else {
         ci_logf("henge: ci: loading %s in slot %d (arena %zu/%zu MiB)\n", path, ns, used >> 20, g_ci_host.size >> 20);
         exe = tl_load_in_ns(&g_ci_host, path, ns, err, errlen);
-        atomic_store(&g_ci_jit_used, ci_arena_used());
         if (!exe) ci_logf("henge: ci: load failed: %s\n", err);
     }
     pthread_mutex_unlock(&g_ci_load_mu);
@@ -2707,11 +2743,12 @@ int henge_tl_run_ci(const char *path,
     int timeout_sec = 0;
     rc = ci_slot_open(s, path, argc, argv, envc, envp, cwd, in_path, cap, err, errlen);
     if (rc == 0 && (timeout_sec = start_timeout(ctx)) <= 0) rc = -4;
-    if (rc != 0) return ci_slot_release(s, cold, ci_slot_close(s, &deadline) ? rc : -2);
+    if (rc != 0) {
+        tl_quiesce_reap_ns(ns);
+        return ci_slot_release(s, cold, ci_slot_close(s, &deadline) ? rc : -2);
+    }
     deadline = ci_deadline(timeout_sec);
     int ran = ci_slot_execute(s, path, timeout_sec, &deadline, err, errlen);
-    /* Refresh JIT usage even after runtime dlopen() calls during guest execution. */
-    atomic_store(&g_ci_jit_used, ci_arena_used());
     if (ran < 0) return ci_slot_release(s, cold, -2);
 
     /* Confirmed quiescence: main guest thread joined and all spawned guest Mach thread ports are dead.
