@@ -1,4 +1,5 @@
 import Combine
+import CommonCrypto
 import Foundation
 import Network
 import Security
@@ -28,6 +29,8 @@ final class CIWorker: ObservableObject {
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxRequestBytes = 8 * 1024 * 1024
+    private static let maxCASBytes = 64 * 1024 * 1024
+    private static let maxCapturePoolSize = 2
     // Inbound+queued is hard-capped at 16 MiB; outbound job execution backpressures once totalOutboundBytes + 10 MiB > 15 MiB
     // (small control/error responses bounded by maxActiveConnections=64 stay inside the remaining ~1 MiB headroom).
     private static let maxInboundAndQueuedBytes = 16 * 1024 * 1024
@@ -54,6 +57,58 @@ final class CIWorker: ObservableObject {
         case queued
         case running
         case finished
+    }
+
+    private final class CaptureBufferPair {
+        let stdout: UnsafeMutableRawPointer
+        let stderr: UnsafeMutableRawPointer
+        let capacity: Int
+        var stdoutUsed = 0, stderrUsed = 0, leaked = false
+        init?(capacity: Int) {
+            guard let out = malloc(capacity) else { return nil }
+            guard let err = malloc(capacity) else { free(out); return nil }
+            out.bindMemory(to: UInt8.self, capacity: capacity)
+            err.bindMemory(to: UInt8.self, capacity: capacity)
+            self.stdout = out; self.stderr = err; self.capacity = capacity
+        }
+        func reset() { stdoutUsed = 0; stderrUsed = 0 }
+        deinit { if !leaked { free(stdout); free(stderr) } }
+    }
+
+    private enum ConnPhase { case reading, busy, closed }
+
+    private final class ActivePut {
+        let digest, tempPath, finalPath: String
+        let expectedLength: Int
+        let keepAlive: Bool
+        var fd: Int32, written = 0
+        var shaCtx = CC_SHA256_CTX()
+        init(digest: String, tempPath: String, finalPath: String, expectedLength: Int, keepAlive: Bool, fd: Int32) {
+            self.digest = digest; self.tempPath = tempPath; self.finalPath = finalPath
+            self.expectedLength = expectedLength; self.keepAlive = keepAlive; self.fd = fd
+            CC_SHA256_Init(&self.shaCtx)
+        }
+        func abortAndCleanup() {
+            if fd >= 0 { close(fd); fd = -1 }
+            unlink(tempPath)
+        }
+        deinit { if fd >= 0 { close(fd); unlink(tempPath) } }
+    }
+
+    private final class ConnState {
+        let conn: NWConnection
+        let connID: ObjectIdentifier
+        let cancelFlag = CancelFlag()
+        let generation: UInt64
+        var phase: ConnPhase = .reading
+        var buffer = Data()
+        var bufferedAccounted = 0
+        var receiveInFlight = false, eof = false, sentContinue = false, currentKeepAlive = false
+        var readTimeout: DispatchWorkItem?
+        var activePut: ActivePut?
+        init(conn: NWConnection, generation: UInt64) {
+            self.conn = conn; self.connID = ObjectIdentifier(conn); self.generation = generation
+        }
     }
 
     private final class QueuedJob {
@@ -127,12 +182,15 @@ final class CIWorker: ObservableObject {
     private var shouldRun = false
     private var didBootPrune = false
     private var runGeneration: UInt64 = 0
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var activeConnections: [ObjectIdentifier: ConnState] = [:]
     private var queuedJobList: [ObjectIdentifier: QueuedJob] = [:]
     private var pendingQueue: [QueuedJob] = []
     private var activeJobWorkspaces: Set<String> = []
     private var execDraining = false
     private var activeSendFinishers: [ObjectIdentifier: () -> Void] = [:]
+    private let capturePoolLock = NSLock()
+    private var capturePool: [CaptureBufferPair] = []
+    private var capturePoolClosed = false
     private let outboundCond = NSCondition()
     private var outboundSignalGen: UInt64 = 0
     private var totalBufferedBytes: Int = 0
@@ -152,6 +210,10 @@ final class CIWorker: ObservableObject {
 
     private var ciRootURL: URL {
         docsURL.appendingPathComponent("CI", isDirectory: true)
+    }
+
+    private var casRootURL: URL {
+        ciRootURL.appendingPathComponent("immutable/cas", isDirectory: true)
     }
 
     private var supportRootURL: URL {
@@ -202,6 +264,26 @@ final class CIWorker: ObservableObject {
             return
         }
         start()
+    }
+
+    private static func isValidSHA256(_ s: String) -> Bool {
+        s.count == 64 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    private func acquireCaptureBuffers() -> CaptureBufferPair? {
+        capturePoolLock.lock()
+        let pooled = capturePool.popLast()
+        capturePoolLock.unlock()
+        if let pooled { pooled.reset(); return pooled }
+        return CaptureBufferPair(capacity: Self.maxOutputBytes)
+    }
+
+    private func releaseCaptureBuffers(_ pair: CaptureBufferPair, timedOut: Bool) {
+        if timedOut { pair.leaked = true; return }
+        pair.reset()
+        capturePoolLock.lock()
+        if !capturePoolClosed && capturePool.count < Self.maxCapturePoolSize { capturePool.append(pair) }
+        capturePoolLock.unlock()
     }
 
     private static func isHexUUID32(_ name: String) -> Bool {
@@ -282,6 +364,12 @@ final class CIWorker: ObservableObject {
                 }
             }
         }
+        if let items = try? fm.contentsOfDirectory(at: casRootURL, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in items where url.lastPathComponent.hasPrefix(".tmp-") {
+                if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   mtime < uploadSafeCutoff { try? fm.removeItem(at: url) }
+            }
+        }
         return prunedCI
     }
 
@@ -295,6 +383,7 @@ final class CIWorker: ObservableObject {
     private func startLocked() {
         guard self.shouldRun, !self.started else { return }
         self.started = true
+        capturePoolLock.lock(); capturePoolClosed = false; capturePoolLock.unlock()
         self.runGeneration &+= 1
         let gen = self.runGeneration
         self.authToken = self.loadOrCreateAuthToken()
@@ -377,17 +466,12 @@ final class CIWorker: ObservableObject {
             job.clearPayload()
             self.releaseOwnedWorkspaceLocked(job)
         }
-        let sendFinishers = Array(self.activeSendFinishers.values)
-        self.activeSendFinishers.removeAll()
-        for finish in sendFinishers {
-            finish()
+        for st in Array(self.activeConnections.values) {
+            self.closeConnectionLocked(st)
         }
-        let conns = Array(self.activeConnections.values)
         self.activeConnections.removeAll()
         self.totalBufferedBytes = 0
-        for conn in conns {
-            conn.cancel()
-        }
+        capturePoolLock.lock(); capturePoolClosed = true; capturePool.removeAll(); capturePoolLock.unlock()
         self.signalOutboundWaiters()
         if wasActive {
             DispatchQueue.main.async {
@@ -494,151 +578,282 @@ final class CIWorker: ObservableObject {
                 "wedged": false,
                 "error": "Job expired in queue after \(waitedSec)s before execution"
             ], on: job.conn, connID: job.connID)
+        } else if let st = self.activeConnections[job.connID] {
+            self.closeConnectionLocked(st)
         } else {
-            self.activeConnections.removeValue(forKey: job.connID)
             job.conn.cancel()
         }
     }
 
-    private func watchQueuedDisconnect(_ conn: NWConnection, job: QueuedJob, remainingDrain: Int = 4096) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: min(4096, max(1, remainingDrain))) { [weak self, weak job] data, _, isComplete, error in
-            guard let self, let job, job.phase == .queued else { return }
-            if isComplete || error != nil {
-                self.cancelQueuedJobLocked(job, expired: false)
-                return
-            }
-            let nextRemaining = remainingDrain - (data?.count ?? 0)
-            if nextRemaining <= 0 {
-                self.cancelQueuedJobLocked(job, expired: false)
-                return
-            }
-            self.watchQueuedDisconnect(conn, job: job, remainingDrain: nextRemaining)
+    private func closeConnectionLocked(_ state: ConnState) {
+        guard state.phase != .closed else { return }
+        state.phase = .closed
+        state.cancelFlag.cancelled = true
+        state.readTimeout?.cancel(); state.readTimeout = nil
+        state.activePut?.abortAndCleanup(); state.activePut = nil
+        if state.bufferedAccounted > 0 {
+            self.totalBufferedBytes = max(0, self.totalBufferedBytes - state.bufferedAccounted)
+            state.bufferedAccounted = 0
         }
+        state.buffer.removeAll(keepingCapacity: false)
+        self.activeConnections.removeValue(forKey: state.connID)
+        self.activeSendFinishers[state.connID]?()
+        if let job = self.queuedJobList[state.connID] {
+            self.cancelQueuedJobLocked(job, expired: false)
+        }
+        state.conn.cancel()
+    }
+
+    private func consumeBufferLocked(_ state: ConnState, count: Int) {
+        let n = min(count, state.buffer.count)
+        guard n > 0 else { return }
+        state.buffer = (n == state.buffer.count) ? Data() : Data(state.buffer[n...])
+        let dec = min(n, state.bufferedAccounted)
+        state.bufferedAccounted -= dec
+        self.totalBufferedBytes = max(0, self.totalBufferedBytes - dec)
+    }
+
+    private func failReadingLocked(_ state: ConnState, _ status: Int, _ msg: String, retryable: Bool = false) {
+        state.activePut?.abortAndCleanup(); state.activePut = nil
+        state.readTimeout?.cancel(); state.readTimeout = nil
+        state.phase = .busy
+        var obj: [String: Any] = ["ok": false, "pre_dispatch": true, "error": msg]
+        if retryable { obj["retryable"] = true }
+        self.sendJSON(status, obj, on: state.conn, connID: state.connID, keepAlive: false)
+    }
+
+    private func armReadTimeoutLocked(_ state: ConnState) {
+        state.readTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self, weak state] in
+            guard let self, let state, state.phase == .reading else { return }
+            state.readTimeout = nil
+            if state.activePut == nil && state.buffer.isEmpty {
+                self.closeConnectionLocked(state)
+            } else {
+                self.failReadingLocked(state, 408, "Request read timeout")
+            }
+        }
+        state.readTimeout = work
+        self.queue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: work)
+    }
+
+    private func startReadingNextRequestLocked(_ state: ConnState) {
+        guard state.phase != .closed, !state.cancelFlag.cancelled, !state.eof,
+              state.generation == self.runGeneration, self.shouldRun else {
+            self.closeConnectionLocked(state)
+            return
+        }
+        state.phase = .reading
+        state.sentContinue = false
+        armReadTimeoutLocked(state)
+        processReadBufferLocked(state)
+    }
+
+    private func ensureReceiveLocked(_ state: ConnState) {
+        guard state.phase != .closed, !state.cancelFlag.cancelled, !state.receiveInFlight, !state.eof else { return }
+        state.receiveInFlight = true
+        state.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak state] data, _, isComplete, error in
+            guard let self, let state else { return }
+            state.receiveInFlight = false
+            guard state.phase != .closed, !state.cancelFlag.cancelled else { return }
+            if state.generation != self.runGeneration || !self.shouldRun {
+                if state.phase == .reading { self.failReadingLocked(state, 503, "CI worker stopped") }
+                else { self.closeConnectionLocked(state) }
+                return
+            }
+            if let data, !data.isEmpty {
+                if self.totalBufferedBytes + self.queuedPayloadBytes + data.count > Self.maxInboundAndQueuedBytes {
+                    if state.phase == .reading { self.failReadingLocked(state, 503, "Server buffer capacity exceeded", retryable: true) }
+                    else { self.closeConnectionLocked(state) }
+                    return
+                }
+                state.buffer.append(data)
+                self.totalBufferedBytes += data.count
+                state.bufferedAccounted += data.count
+            }
+            if isComplete || error != nil {
+                state.eof = true
+                if state.phase == .reading {
+                    if error == nil && !state.buffer.isEmpty { self.processReadBufferLocked(state) }
+                    if state.phase == .reading { self.closeConnectionLocked(state) }
+                } else if let job = self.queuedJobList[state.connID] {
+                    self.cancelQueuedJobLocked(job, expired: false)
+                }
+                return
+            }
+            if state.phase == .reading {
+                self.processReadBufferLocked(state)
+            } else if let job = self.queuedJobList[state.connID], job.phase == .queued {
+                if state.buffer.count > Self.maxRequestBytes + Self.maxHeaderBytes {
+                    self.cancelQueuedJobLocked(job, expired: false)
+                } else {
+                    self.ensureReceiveLocked(state)
+                }
+            }
+        }
+    }
+
+    private func processReadBufferLocked(_ state: ConnState) {
+        guard state.phase == .reading else { return }
+        if state.activePut != nil { feedActivePutLocked(state); return }
+        if state.buffer.isEmpty { ensureReceiveLocked(state); return }
+        switch self.parseHTTPHead(state.buffer) {
+        case .needMoreHeaders:
+            ensureReceiveLocked(state)
+        case .invalid(let status, let msg):
+            failReadingLocked(state, status, msg)
+        case .head(let head, let headerEnd):
+            if head.method == "PUT" && head.route.hasPrefix("/cas/") {
+                beginCASPutLocked(head, headerEnd: headerEnd, state: state)
+                return
+            }
+            if head.contentLength > Self.maxRequestBytes {
+                failReadingLocked(state, 413, "Request too large")
+                return
+            }
+            let totalNeeded = headerEnd + head.contentLength
+            if state.buffer.count < totalNeeded {
+                if head.wantsContinue && !state.sentContinue {
+                    state.sentContinue = true
+                    state.conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+                }
+                ensureReceiveLocked(state)
+                return
+            }
+            let body = state.buffer.subdata(in: headerEnd..<totalNeeded)
+            consumeBufferLocked(state, count: totalNeeded)
+            state.readTimeout?.cancel(); state.readTimeout = nil
+            state.phase = .busy
+            let req = HTTPRequest(method: head.method, path: head.path, route: head.route, headers: head.headers, body: body, keepAlive: head.keepAlive)
+            self.dispatch(req, state: state)
+        }
+    }
+
+    private func beginCASPutLocked(_ head: HTTPHead, headerEnd: Int, state: ConnState) {
+        guard isAuthorized(head.headers) else {
+            failReadingLocked(state, 401, "Unauthorized: missing or invalid Bearer token"); return
+        }
+        let digest = String(head.route.dropFirst("/cas/".count))
+        guard Self.isValidSHA256(digest) else {
+            failReadingLocked(state, 400, "Invalid CAS sha256 digest"); return
+        }
+        guard head.contentLength <= Self.maxCASBytes else {
+            failReadingLocked(state, 413, "CAS object exceeds 64 MiB limit"); return
+        }
+        guard (try? FileManager.default.createDirectory(at: casRootURL, withIntermediateDirectories: true)) != nil,
+              let casCanonical = canonicalizePath(casRootURL.path) else {
+            failReadingLocked(state, 500, "Failed to prepare CAS directory"); return
+        }
+        let tempPath = casCanonical + "/.tmp-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let finalPath = casCanonical + "/" + digest
+        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            failReadingLocked(state, 500, "Failed to create CAS temp file"); return
+        }
+        consumeBufferLocked(state, count: headerEnd)
+        if head.wantsContinue && state.buffer.count < head.contentLength {
+            state.sentContinue = true
+            state.conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+        }
+        state.activePut = ActivePut(digest: digest, tempPath: tempPath, finalPath: finalPath, expectedLength: head.contentLength, keepAlive: head.keepAlive, fd: fd)
+        armReadTimeoutLocked(state)
+        feedActivePutLocked(state)
+    }
+
+    private func feedActivePutLocked(_ state: ConnState) {
+        guard let put = state.activePut else { return }
+        let remaining = put.expectedLength - put.written
+        if remaining > 0 && !state.buffer.isEmpty {
+            let take = min(remaining, state.buffer.count)
+            let ok: Bool = state.buffer.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return true }
+                var off = 0
+                while off < take {
+                    let n = Darwin.write(put.fd, base.advanced(by: off), take - off)
+                    if n < 0 { if errno == EINTR { continue }; return false }
+                    if n == 0 { return false }
+                    CC_SHA256_Update(&put.shaCtx, base.advanced(by: off), CC_LONG(n))
+                    off += n
+                }
+                return true
+            }
+            guard ok else { failReadingLocked(state, 500, "Failed writing CAS object"); return }
+            put.written += take
+            consumeBufferLocked(state, count: take)
+            armReadTimeoutLocked(state)
+        }
+        if put.written < put.expectedLength { ensureReceiveLocked(state); return }
+        state.activePut = nil
+        state.readTimeout?.cancel(); state.readTimeout = nil
+        state.phase = .busy
+        var digestBytes = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digestBytes, &put.shaCtx)
+        if digestBytes.map({ String(format: "%02x", $0) }).joined() != put.digest {
+            put.abortAndCleanup()
+            self.sendJSON(400, ["ok": false, "error": "SHA-256 digest mismatch"], on: state.conn, connID: state.connID, keepAlive: put.keepAlive)
+            return
+        }
+        guard fchmod(put.fd, 0o755) == 0 else {
+            put.abortAndCleanup()
+            self.sendJSON(500, ["ok": false, "error": "Failed setting CAS permissions"], on: state.conn, connID: state.connID, keepAlive: false)
+            return
+        }
+        let closeRc = close(put.fd); put.fd = -1
+        var exSt = stat()
+        let existed = (lstat(put.finalPath, &exSt) == 0 && (exSt.st_mode & S_IFMT) == S_IFREG)
+        guard closeRc == 0 && rename(put.tempPath, put.finalPath) == 0 else {
+            unlink(put.tempPath)
+            self.sendJSON(500, ["ok": false, "error": "Failed committing CAS object"], on: state.conn, connID: state.connID, keepAlive: false)
+            return
+        }
+        self.sendJSON(existed ? 200 : 201, [
+            "ok": true, "sha256": put.digest, "path": "/Documents/CI/immutable/cas/\(put.digest)", "size": put.expectedLength
+        ], on: state.conn, connID: state.connID, keepAlive: put.keepAlive)
     }
 
     private func handle(_ conn: NWConnection, generation: UInt64) {
         if generation != self.runGeneration || self.activeConnections.count >= Self.maxActiveConnections {
-            conn.cancel()
-            return
+            conn.cancel(); return
         }
-        let connID = ObjectIdentifier(conn)
-        let cancelFlag = CancelFlag()
-        activeConnections[connID] = conn
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                cancelFlag.cancelled = true
-                self?.activeConnections.removeValue(forKey: connID)
-                self?.activeSendFinishers[connID]?()
-                if let job = self?.queuedJobList[connID] {
-                    self?.cancelQueuedJobLocked(job, expired: false)
-                }
-            default:
-                break
-            }
+        let state = ConnState(conn: conn, generation: generation)
+        activeConnections[state.connID] = state
+        conn.stateUpdateHandler = { [weak self, weak state] cs in
+            if case .failed = cs, let self, let state { self.closeConnectionLocked(state) }
+            else if case .cancelled = cs, let self, let state { self.closeConnectionLocked(state) }
         }
         conn.start(queue: queue)
         if self.activeConnections.count > Self.maxNormalConnections {
-            sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "Too many concurrent connections"], on: conn, connID: connID)
+            state.phase = .busy
+            sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "Too many concurrent connections"], on: conn, connID: state.connID, keepAlive: false)
             return
         }
-        var buffer = Data()
-        var bufferedAccounted = 0
-        var sentContinue = false
-        var finished = false
+        startReadingNextRequestLocked(state)
+    }
 
-        func releaseBufferAccounting() {
-            if bufferedAccounted > 0 {
-                self.totalBufferedBytes = max(0, self.totalBufferedBytes - bufferedAccounted)
-                bufferedAccounted = 0
-            }
-        }
-
-        let timeoutWork = DispatchWorkItem { [weak self] in
-            guard let self, !finished else { return }
-            finished = true
-            releaseBufferAccounting()
-            self.sendJSON(408, ["ok": false, "pre_dispatch": true, "error": "Request read timeout"], on: conn, connID: connID)
-        }
-        queue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
-
-        func finishWithError(_ status: Int, _ msg: String, retryable: Bool = false) {
-            guard !finished else { return }
-            finished = true
-            timeoutWork.cancel()
-            releaseBufferAccounting()
-            var obj: [String: Any] = ["ok": false, "pre_dispatch": true, "error": msg]
-            if retryable { obj["retryable"] = true }
-            self.sendJSON(status, obj, on: conn, connID: connID)
-        }
-
-        func receiveMore() {
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-                guard let self, !finished else { return }
-                if generation != self.runGeneration {
-                    finishWithError(503, "CI worker stopped")
-                    return
-                }
-                if let data, !data.isEmpty {
-                    if self.totalBufferedBytes + self.queuedPayloadBytes + data.count > Self.maxInboundAndQueuedBytes {
-                        finishWithError(503, "Server buffer capacity exceeded", retryable: true)
-                        return
-                    }
-                    buffer.append(data)
-                    self.totalBufferedBytes += data.count
-                    bufferedAccounted += data.count
-                }
-                if buffer.count > Self.maxRequestBytes + Self.maxHeaderBytes {
-                    finishWithError(413, "Request too large")
-                    return
-                }
-                switch self.parseHTTP(buffer) {
-                case .valid(let req):
-                    finished = true
-                    timeoutWork.cancel()
-                    releaseBufferAccounting()
-                    self.dispatch(req, on: conn, connID: connID, cancelFlag: cancelFlag, generation: generation)
-                    return
-                case .invalid(let status, let msg):
-                    finishWithError(status, msg)
-                    return
-                case .incomplete(let needsContinue):
-                    if needsContinue && !sentContinue {
-                        sentContinue = true
-                        conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
-                    }
-                }
-                if isComplete || error != nil {
-                    finished = true
-                    timeoutWork.cancel()
-                    releaseBufferAccounting()
-                    self.activeConnections.removeValue(forKey: connID)
-                    conn.cancel()
-                    return
-                }
-                receiveMore()
-            }
-        }
-        receiveMore()
+    private struct HTTPHead {
+        let method, path, route: String
+        let headers: [String: String]
+        let contentLength: Int
+        let keepAlive, wantsContinue: Bool
     }
 
     private struct HTTPRequest {
-        let method: String
-        let path: String
+        let method, path, route: String
         let headers: [String: String]
         let body: Data
+        let keepAlive: Bool
     }
 
-    private enum ParseResult {
-        case incomplete(needsContinue: Bool)
-        case valid(HTTPRequest)
+    private enum HeadParseResult {
+        case needMoreHeaders
+        case head(HTTPHead, headerEnd: Int)
         case invalid(Int, String)
     }
 
-    private func parseHTTP(_ data: Data) -> ParseResult {
+    private func parseHTTPHead(_ data: Data) -> HeadParseResult {
         guard let sep = data.range(of: Data("\r\n\r\n".utf8)) else {
             if data.count > Self.maxHeaderBytes { return .invalid(431, "Headers too large") }
-            return .incomplete(needsContinue: false)
+            return .needMoreHeaders
         }
         if sep.lowerBound > Self.maxHeaderBytes {
             return .invalid(431, "Headers too large")
@@ -656,7 +871,7 @@ final class CIWorker: ObservableObject {
         let method = String(parts[0])
         let path = String(parts[1])
         let httpVersion = String(parts[2])
-        if method != "GET" && method != "POST" {
+        if method != "GET" && method != "POST" && method != "HEAD" && method != "PUT" {
             return .invalid(405, "Method not allowed")
         }
 
@@ -676,7 +891,7 @@ final class CIWorker: ObservableObject {
             if singleValueHeaders.contains(key) && headers[key] != nil {
                 return .invalid(400, "Duplicate \(key) header")
             }
-            headers[key] = val
+            headers[key] = (key == "connection" && headers[key] != nil) ? (headers[key]! + "," + val) : val
         }
         if httpVersion == "HTTP/1.1" && headers["host"] == nil {
             return .invalid(400, "Missing Host header")
@@ -692,19 +907,16 @@ final class CIWorker: ObservableObject {
                   let parsed = Int(clStr), parsed >= 0 else {
                 return .invalid(400, "Invalid Content-Length")
             }
-            if parsed > Self.maxRequestBytes {
-                return .invalid(413, "Request too large")
-            }
             contentLength = parsed
         }
-        let bodyStart = sep.upperBound
-        let needsContinue = (headers["expect"]?.lowercased().contains("100-continue") == true) &&
-            (data.count < bodyStart + contentLength)
-        if data.count < bodyStart + contentLength {
-            return .incomplete(needsContinue: needsContinue)
+        if (method == "GET" || method == "HEAD") && contentLength > 0 {
+            return .invalid(400, "\(method) cannot have a request body")
         }
-        let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
-        return .valid(HTTPRequest(method: method, path: path, headers: headers, body: body))
+        let connTokens = (headers["connection"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        let keepAlive = connTokens.contains("close") ? false : (httpVersion == "HTTP/1.1" || connTokens.contains("keep-alive"))
+        let route = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        let wantsContinue = headers["expect"]?.lowercased().contains("100-continue") == true
+        return .head(HTTPHead(method: method, path: path, route: route, headers: headers, contentLength: contentLength, keepAlive: keepAlive, wantsContinue: wantsContinue), headerEnd: sep.upperBound)
     }
 
     private static func isHTTPTokenChar(_ c: Character) -> Bool {
@@ -720,15 +932,16 @@ final class CIWorker: ObservableObject {
         }
     }
 
-    private func sendJSON(_ status: Int, _ obj: [String: Any], on conn: NWConnection, connID: ObjectIdentifier? = nil) {
+    private func sendJSON(_ status: Int, _ obj: [String: Any], on conn: NWConnection, connID: ObjectIdentifier? = nil, keepAlive: Bool? = nil) {
         let body = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
-        sendRawJSON(status, body: body, on: conn, connID: connID)
+        sendRawJSON(status, body: body, on: conn, connID: connID, keepAlive: keepAlive)
     }
 
-    private func sendRawJSON(_ status: Int, body: Data, on conn: NWConnection, connID: ObjectIdentifier? = nil) {
+    private func sendRawJSON(_ status: Int, body: Data, on conn: NWConnection, connID: ObjectIdentifier? = nil, keepAlive: Bool? = nil, contentType: String? = "application/json", headContentLength: Int? = nil) {
         let reason: String
         switch status {
         case 200: reason = "OK"
+        case 201: reason = "Created"
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
         case 403: reason = "Forbidden"
@@ -746,16 +959,23 @@ final class CIWorker: ObservableObject {
         case 504: reason = "Gateway Timeout"
         default: reason = "Error"
         }
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var resp = Data(header.utf8)
-        resp.append(body)
-        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
-            self.sendPreparedLocked(resp, on: conn, connID: connID)
-        } else {
-            self.queue.async { [weak self] in
-                self?.sendPreparedLocked(resp, on: conn, connID: connID)
-            }
+        let runOnQueue = {
+            let key = connID ?? ObjectIdentifier(conn)
+            let st = self.activeConnections[key]
+            if let st, st.phase == .closed || st.cancelFlag.cancelled { return }
+            let allowByStatus = status != 401 && status != 408 && status != 413 && status != 431 && status != 501
+            let wantKA = keepAlive ?? ((st?.currentKeepAlive ?? false) && allowByStatus)
+            let effectiveKA = wantKA && st != nil && !(st?.eof ?? true) && st?.generation == self.runGeneration && self.shouldRun
+            var header = "HTTP/1.1 \(status) \(reason)\r\n"
+            if let contentType { header += "Content-Type: \(contentType)\r\n" }
+            if !self.cacheEpoch.isEmpty { header += "X-CI-Cache-Epoch: \(self.cacheEpoch)\r\n" }
+            header += "Content-Length: \(headContentLength ?? body.count)\r\nConnection: \(effectiveKA ? "keep-alive" : "close")\r\n\r\n"
+            var resp = Data(header.utf8)
+            if headContentLength == nil { resp.append(body) }
+            self.sendPreparedLocked(resp, on: conn, connID: key, state: st, keepAlive: effectiveKA)
         }
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil { runOnQueue() }
+        else { self.queue.async(execute: runOnQueue) }
     }
 
     private func signalOutboundWaiters() {
@@ -765,44 +985,40 @@ final class CIWorker: ObservableObject {
         outboundCond.unlock()
     }
 
-    private func sendPreparedLocked(_ resp: Data, on conn: NWConnection, connID: ObjectIdentifier?) {
-        let key = connID ?? ObjectIdentifier(conn)
+    private func sendPreparedLocked(_ resp: Data, on conn: NWConnection, connID: ObjectIdentifier, state: ConnState?, keepAlive: Bool) {
         let respBytes = resp.count
         var finished = false
         var timeoutItem: DispatchWorkItem?
         self.totalOutboundBytes += respBytes
 
-        let completeSend: () -> Void = { [weak self] in
+        let completeSend: (Bool) -> Void = { [weak self] canKeepOpen in
             guard !finished else { return }
             finished = true
-            timeoutItem?.cancel()
-            timeoutItem = nil
-            if let self {
-                self.activeSendFinishers.removeValue(forKey: key)
-                self.totalOutboundBytes = max(0, self.totalOutboundBytes - respBytes)
-                if let connID {
-                    self.activeConnections.removeValue(forKey: connID)
-                }
-                self.signalOutboundWaiters()
+            timeoutItem?.cancel(); timeoutItem = nil
+            guard let self else { conn.cancel(); return }
+            self.activeSendFinishers.removeValue(forKey: connID)
+            self.totalOutboundBytes = max(0, self.totalOutboundBytes - respBytes)
+            self.signalOutboundWaiters()
+            if canKeepOpen, keepAlive, let state,
+               state.phase != .closed, !state.cancelFlag.cancelled, !state.eof,
+               state.generation == self.runGeneration, self.shouldRun {
+                self.startReadingNextRequestLocked(state)
+            } else if let state {
+                self.closeConnectionLocked(state)
+            } else {
+                self.activeConnections.removeValue(forKey: connID)
+                conn.cancel()
             }
-            conn.cancel()
         }
 
-        let work = DispatchWorkItem {
-            completeSend()
-        }
+        let work = DispatchWorkItem { completeSend(false) }
         timeoutItem = work
-        self.activeSendFinishers[key] = completeSend
+        self.activeSendFinishers[connID] = { completeSend(false) }
         self.queue.asyncAfter(deadline: .now() + Self.sendTimeoutSec, execute: work)
 
-        conn.send(content: resp, completion: .contentProcessed { [weak self] _ in
-            guard let self else {
-                conn.cancel()
-                return
-            }
-            self.queue.async {
-                completeSend()
-            }
+        conn.send(content: resp, completion: .contentProcessed { [weak self] sendErr in
+            guard let self else { conn.cancel(); return }
+            self.queue.async { completeSend(sendErr == nil) }
         })
     }
 
@@ -963,8 +1179,30 @@ final class CIWorker: ObservableObject {
         return nil
     }
 
-    private func dispatch(_ req: HTTPRequest, on conn: NWConnection, connID: ObjectIdentifier, cancelFlag: CancelFlag, generation: UInt64) {
-        let route = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
+    private func dispatch(_ req: HTTPRequest, state: ConnState) {
+        let conn = state.conn, connID = state.connID, cancelFlag = state.cancelFlag, generation = state.generation
+        let route = req.route
+        state.currentKeepAlive = req.keepAlive
+        if req.method == "HEAD" && route.hasPrefix("/cas/") {
+            guard isAuthorized(req.headers) else {
+                sendRawJSON(401, body: Data(), on: conn, connID: connID, keepAlive: false, contentType: nil, headContentLength: 0); return
+            }
+            let digest = String(route.dropFirst("/cas/".count))
+            guard Self.isValidSHA256(digest) else {
+                sendRawJSON(400, body: Data(), on: conn, connID: connID, keepAlive: false, contentType: nil, headContentLength: 0); return
+            }
+            var st = stat()
+            if let casCanonical = canonicalizePath(casRootURL.path),
+               lstat(casCanonical + "/" + digest, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                sendRawJSON(200, body: Data(), on: conn, connID: connID, keepAlive: req.keepAlive, contentType: "application/octet-stream", headContentLength: Int(st.st_size))
+            } else {
+                sendRawJSON(404, body: Data(), on: conn, connID: connID, keepAlive: req.keepAlive, contentType: nil, headContentLength: 0)
+            }
+            return
+        }
+        if req.method == "HEAD" {
+            sendRawJSON(404, body: Data(), on: conn, connID: connID, keepAlive: req.keepAlive, contentType: nil, headContentLength: 0); return
+        }
         if req.method == "GET" && route == "/health" {
             let jitUsed = Int(henge_tl_ci_jit_used())
             let jitTotal = Int(henge_tl_ci_jit_total())
@@ -1099,7 +1337,16 @@ final class CIWorker: ObservableObject {
                 ], on: conn, connID: connID)
                 return
             }
-            guard let binPath = resolveContainedPath(rawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
+            var effectiveRawPath = rawPath
+            if rawPath.hasPrefix("cas://") {
+                let digest = String(rawPath.dropFirst("cas://".count))
+                guard Self.isValidSHA256(digest) else {
+                    sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid cas:// digest"], on: conn, connID: connID)
+                    return
+                }
+                effectiveRawPath = "/Documents/CI/immutable/cas/\(digest)"
+            }
+            guard let binPath = resolveContainedPath(effectiveRawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
                 return
             }
@@ -1108,7 +1355,12 @@ final class CIWorker: ObservableObject {
                 return
             }
             var binSt = stat()
-            if stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
+            if let casCanonical = canonicalizePath(casRootURL.path), isWithin(binPath, root: casCanonical) {
+                if lstat(binPath, &binSt) != 0 || (binSt.st_mode & S_IFMT) != S_IFREG {
+                    sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "CAS binary not found or not a regular file"], on: conn, connID: connID)
+                    return
+                }
+            } else if stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must be a regular file"], on: conn, connID: connID)
                 return
             }
@@ -1298,8 +1550,7 @@ final class CIWorker: ObservableObject {
             }
 
             if cancelFlag.cancelled || self.runGeneration != generation || !self.shouldRun {
-                self.activeConnections.removeValue(forKey: connID)
-                conn.cancel()
+                self.closeConnectionLocked(state)
                 return
             }
 
@@ -1338,7 +1589,7 @@ final class CIWorker: ObservableObject {
             }
             job.expiryTimer = expiryTimer
             expiryTimer.resume()
-            watchQueuedDisconnect(conn, job: job)
+            ensureReceiveLocked(state)
 
             if !execDraining {
                 execDraining = true
@@ -1403,8 +1654,11 @@ final class CIWorker: ObservableObject {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                     job.clearPayload()
-                    self.activeConnections.removeValue(forKey: job.connID)
-                    job.conn.cancel()
+                    if let st = self.activeConnections[job.connID] {
+                        self.closeConnectionLocked(st)
+                    } else {
+                        job.conn.cancel()
+                    }
                     self.releaseOwnedWorkspaceLocked(job)
                 } else if waitedNs > timeoutNs {
                     job.phase = .finished
@@ -1478,7 +1732,7 @@ final class CIWorker: ObservableObject {
                 continue
             }
             if let rejectBody, let job = nextJob {
-                self.sendJSON(rejectStatus, rejectBody, on: job.conn, connID: job.connID)
+                self.sendJSON(rejectStatus, rejectBody, on: job.conn, connID: job.connID, keepAlive: rejectStatus == 503 ? false : nil)
                 continue
             }
             if let job = nextJob {
@@ -1542,39 +1796,42 @@ final class CIWorker: ObservableObject {
             return
         }
 
-        var stdoutBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
-        var stderrBuf = [UInt8](repeating: 0, count: Self.maxOutputBytes)
+        guard let captureBufs = self.acquireCaptureBuffers() else {
+            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory allocating capture buffers"], on: job.conn, connID: job.connID)
+            return
+        }
+        defer { self.releaseCaptureBuffers(captureBufs, timedOut: timedOut) }
         var capture = HengeCiCapture()
         var errBuf = [CChar](repeating: 0, count: 512)
         let t0 = CFAbsoluteTimeGetCurrent()
-        let rc: Int32 = stdoutBuf.withUnsafeMutableBufferPointer { outPtr in
-            stderrBuf.withUnsafeMutableBufferPointer { errOutPtr in
-                capture.stdout_buf = outPtr.baseAddress
-                capture.stdout_cap = Self.maxOutputBytes
-                capture.stderr_buf = errOutPtr.baseAddress
-                capture.stderr_cap = Self.maxOutputBytes
-                return cArgv.withUnsafeBufferPointer { ab in
-                    cEnvp.withUnsafeBufferPointer { eb in
-                        let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
-                        let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
-                        return henge_tl_run_ci(
-                            job.binPath,
-                            Int32(argvStrings.count), avPtr,
-                            Int32(envStrings.count), evPtr,
-                            job.cwdPath,
-                            finalInPath.isEmpty ? nil : finalInPath,
-                            job.reqTimeout,
-                            &capture,
-                            &errBuf, errBuf.count
-                        )
-                    }
-                }
+        capture.stdout_buf = captureBufs.stdout.assumingMemoryBound(to: UInt8.self)
+        capture.stdout_cap = captureBufs.capacity
+        capture.stderr_buf = captureBufs.stderr.assumingMemoryBound(to: UInt8.self)
+        capture.stderr_cap = captureBufs.capacity
+        let rc: Int32 = cArgv.withUnsafeBufferPointer { ab in
+            cEnvp.withUnsafeBufferPointer { eb in
+                let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
+                let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
+                return henge_tl_run_ci(
+                    job.binPath,
+                    Int32(argvStrings.count), avPtr,
+                    Int32(envStrings.count), evPtr,
+                    job.cwdPath,
+                    finalInPath.isEmpty ? nil : finalInPath,
+                    job.reqTimeout,
+                    &capture,
+                    &errBuf, errBuf.count
+                )
             }
         }
         if rc == -2 { timedOut = true }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        let stdoutText = String(decoding: stdoutBuf.prefix(capture.stdout_captured), as: UTF8.self)
-        let stderrText = String(decoding: stderrBuf.prefix(capture.stderr_captured), as: UTF8.self)
+        let outLen = min(Int(capture.stdout_captured), captureBufs.capacity)
+        let errLen = min(Int(capture.stderr_captured), captureBufs.capacity)
+        captureBufs.stdoutUsed = outLen
+        captureBufs.stderrUsed = errLen
+        let stdoutText = outLen > 0 ? String(decoding: UnsafeRawBufferPointer(start: captureBufs.stdout, count: outLen), as: UTF8.self) : ""
+        let stderrText = errLen > 0 ? String(decoding: UnsafeRawBufferPointer(start: captureBufs.stderr, count: errLen), as: UTF8.self) : ""
         let errText = String(cString: errBuf)
         let missingCalled = withUnsafePointer(to: &capture.missing_called) {
             $0.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
@@ -1646,6 +1903,6 @@ final class CIWorker: ObservableObject {
             resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
             bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
         }
-        self.sendRawJSON(status, body: bodyData, on: job.conn, connID: job.connID)
+        self.sendRawJSON(status, body: bodyData, on: job.conn, connID: job.connID, keepAlive: wedged ? false : nil)
     }
 }
