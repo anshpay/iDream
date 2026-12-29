@@ -104,6 +104,7 @@ final class CIWorker: ObservableObject {
         let cancelFlag = CancelFlag()
         let generation: UInt64
         var phase: ConnPhase = .reading
+        var streaming = false
         var buffer = Data()
         var bufferedAccounted = 0
         var receiveInFlight = false, eof = false, sentContinue = false, currentKeepAlive = false
@@ -114,69 +115,42 @@ final class CIWorker: ObservableObject {
         }
     }
 
-    private final class QueuedJob {
-        var phase: JobPhase = .queued
-        var expiryTimer: DispatchSourceTimer?
-        let conn: NWConnection
-        let connID: ObjectIdentifier
-        let cancelFlag: CancelFlag
-        let generation: UInt64
-        let enqueueUptimeNs: UInt64
-        let reqQueueTimeout: Int
-        let reqMutableEpoch: UInt64?
-        let payloadBytes: Int
-        let binPath: String
-        let cwdPath: String
+    private struct RunSpec {
+        let binPath, cwdPath: String
         let ownedJobDir: String?
         let canCleanupCwd: Bool
         let resolvedStdinPath: String
         let reqTimeout: Int32
-        var extraArgs: [String]
-        var envMap: [String: String]
-        var stdinData: Data?
+        let extraArgs: [String]
+        let envMap: [String: String]
+        let stdinData: Data?
+        let reqMutableEpoch: UInt64?
+    }
 
-        init(
-            conn: NWConnection,
-            connID: ObjectIdentifier,
-            cancelFlag: CancelFlag,
-            generation: UInt64,
-            enqueueUptimeNs: UInt64,
-            reqQueueTimeout: Int,
-            reqMutableEpoch: UInt64?,
-            payloadBytes: Int,
-            binPath: String,
-            cwdPath: String,
-            ownedJobDir: String?,
-            canCleanupCwd: Bool,
-            resolvedStdinPath: String,
-            reqTimeout: Int32,
-            extraArgs: [String],
-            envMap: [String: String],
-            stdinData: Data?
-        ) {
-            self.conn = conn
-            self.connID = connID
-            self.cancelFlag = cancelFlag
-            self.generation = generation
-            self.enqueueUptimeNs = enqueueUptimeNs
-            self.reqQueueTimeout = reqQueueTimeout
-            self.reqMutableEpoch = reqMutableEpoch
+    private final class QueuedJob {
+        var phase: JobPhase = .queued
+        var expiryTimer: DispatchSourceTimer?
+        let state: ConnState
+        var conn: NWConnection { state.conn }
+        var connID: ObjectIdentifier { state.connID }
+        var cancelFlag: CancelFlag { state.cancelFlag }
+        var generation: UInt64 { state.generation }
+        let enqueueUptimeNs = DispatchTime.now().uptimeNanoseconds
+        let reqQueueTimeout: Int
+        let reqMutableEpoch: UInt64?
+        let payloadBytes: Int
+        let specs: [RunSpec]
+        let batchTimeout: TimeInterval?
+        let failFast: Bool
+
+        init(state: ConnState, specs: [RunSpec], payloadBytes: Int, queueTimeout: Int, batchTimeout: TimeInterval?, failFast: Bool) {
+            self.state = state
+            self.specs = specs
             self.payloadBytes = payloadBytes
-            self.binPath = binPath
-            self.cwdPath = cwdPath
-            self.ownedJobDir = ownedJobDir
-            self.canCleanupCwd = canCleanupCwd
-            self.resolvedStdinPath = resolvedStdinPath
-            self.reqTimeout = reqTimeout
-            self.extraArgs = extraArgs
-            self.envMap = envMap
-            self.stdinData = stdinData
-        }
-
-        func clearPayload() {
-            extraArgs.removeAll(keepingCapacity: false)
-            envMap.removeAll(keepingCapacity: false)
-            stdinData = nil
+            self.reqQueueTimeout = queueTimeout
+            self.reqMutableEpoch = specs.compactMap(\.reqMutableEpoch).first
+            self.batchTimeout = batchTimeout
+            self.failFast = failFast
         }
     }
 
@@ -493,8 +467,7 @@ final class CIWorker: ObservableObject {
             job.expiryTimer = nil
             self.queuedJobs = max(0, self.queuedJobs - 1)
             self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-            job.clearPayload()
-            self.releaseOwnedWorkspaceLocked(job)
+            job.specs.forEach(self.releaseOwnedWorkspaceLocked)
         }
         for st in Array(self.activeConnections.values) {
             self.closeConnectionLocked(st)
@@ -571,7 +544,7 @@ final class CIWorker: ObservableObject {
         return constantTimeEquals(provided, authToken)
     }
 
-    private func releaseOwnedWorkspaceLocked(_ job: QueuedJob) {
+    private func releaseOwnedWorkspaceLocked(_ job: RunSpec) {
         guard let dir = job.ownedJobDir else { return }
         if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
             let cleanupTarget = job.cwdPath
@@ -595,9 +568,8 @@ final class CIWorker: ObservableObject {
         self.pendingQueue.removeAll { $0 === job }
         self.queuedJobs = max(0, self.queuedJobs - 1)
         self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-        job.clearPayload()
         self.signalOutboundWaiters()
-        self.releaseOwnedWorkspaceLocked(job)
+        job.specs.forEach(self.releaseOwnedWorkspaceLocked)
         if expired {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let waitedSec = Int(nowNs >= job.enqueueUptimeNs ? (nowNs - job.enqueueUptimeNs) / 1_000_000_000 : 0)
@@ -678,6 +650,7 @@ final class CIWorker: ObservableObject {
             return
         }
         state.phase = .reading
+        state.streaming = false
         state.sentContinue = false
         armReadTimeoutLocked(state)
         processReadBufferLocked(state)
@@ -710,16 +683,16 @@ final class CIWorker: ObservableObject {
                 if state.phase == .reading {
                     if error == nil && !state.buffer.isEmpty { self.processReadBufferLocked(state) }
                     if state.phase == .reading { self.closeConnectionLocked(state) }
-                } else if let job = self.queuedJobList[state.connID] {
-                    self.cancelQueuedJobLocked(job, expired: false)
+                } else if state.streaming || self.queuedJobList[state.connID] != nil {
+                    self.closeConnectionLocked(state)
                 }
                 return
             }
             if state.phase == .reading {
                 self.processReadBufferLocked(state)
-            } else if let job = self.queuedJobList[state.connID], job.phase == .queued {
+            } else if state.streaming || self.queuedJobList[state.connID] != nil {
                 if state.buffer.count > Self.maxRequestBytes + Self.maxHeaderBytes {
-                    self.cancelQueuedJobLocked(job, expired: false)
+                    self.closeConnectionLocked(state)
                 } else {
                     self.ensureReceiveLocked(state)
                 }
@@ -1022,7 +995,7 @@ final class CIWorker: ObservableObject {
         outboundCond.unlock()
     }
 
-    private func sendPreparedLocked(_ resp: Data, on conn: NWConnection, connID: ObjectIdentifier, state: ConnState?, keepAlive: Bool) {
+    private func sendPreparedLocked(_ resp: Data, on conn: NWConnection, connID: ObjectIdentifier, state: ConnState?, keepAlive: Bool, partSent: DispatchSemaphore? = nil) {
         let respBytes = resp.count
         var finished = false
         var timeoutItem: DispatchWorkItem?
@@ -1032,6 +1005,7 @@ final class CIWorker: ObservableObject {
             guard !finished else { return }
             finished = true
             timeoutItem?.cancel(); timeoutItem = nil
+            defer { partSent?.signal() }
             guard let self else { conn.cancel(); return }
             self.activeSendFinishers.removeValue(forKey: connID)
             self.totalOutboundBytes = max(0, self.totalOutboundBytes - respBytes)
@@ -1039,7 +1013,7 @@ final class CIWorker: ObservableObject {
             if canKeepOpen, keepAlive, let state,
                state.phase != .closed, !state.cancelFlag.cancelled, !state.eof,
                state.generation == self.runGeneration, self.shouldRun {
-                self.startReadingNextRequestLocked(state)
+                if partSent == nil { self.startReadingNextRequestLocked(state) }
             } else if let state {
                 self.closeConnectionLocked(state)
             } else {
@@ -1216,6 +1190,20 @@ final class CIWorker: ObservableObject {
         return nil
     }
 
+    private func availabilityError() -> [String: Any]? {
+        if henge_tl_ci_wedged() != 0 {
+            return ["ok": false, "wedged": true, "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"]
+        }
+        if henge_tl_ci_jit_available() == 0 {
+            let owner = henge_tl_ci_jit_owner_name().map { String(cString: $0) } ?? "other"
+            return ["ok": false, "pre_dispatch": true, "jit_owner": owner, "error": "JIT region is currently owned by \(owner); relaunch iDream for CI"]
+        }
+        if henge_tl_ci_jit_total() == 0 || !(JITBootstrap.prewarmed || JITBootstrap.isLive) {
+            return ["ok": false, "pre_dispatch": true, "retryable": true, "error": "JIT prewarm not ready yet"]
+        }
+        return nil
+    }
+
     private func dispatch(_ req: HTTPRequest, state: ConnState) {
         let conn = state.conn, connID = state.connID, cancelFlag = state.cancelFlag, generation = state.generation
         let route = req.route
@@ -1313,7 +1301,7 @@ final class CIWorker: ObservableObject {
             ], on: conn, connID: connID)
             return
         }
-        if req.method == "POST" && route == "/run" {
+        if req.method == "POST" && (route == "/run" || route == "/batch") {
             guard isAuthorized(req.headers) else {
                 sendJSON(401, ["ok": false, "pre_dispatch": true, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
                 return
@@ -1323,27 +1311,82 @@ final class CIWorker: ObservableObject {
                 sendJSON(415, ["ok": false, "pre_dispatch": true, "error": "Content-Type must be application/json"], on: conn, connID: connID)
                 return
             }
-            if henge_tl_ci_wedged() != 0 {
-                sendJSON(503, ["ok": false, "wedged": true, "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"], on: conn, connID: connID)
-                return
-            }
-            if henge_tl_ci_jit_available() == 0 {
-                let owner = henge_tl_ci_jit_owner_name().map { String(cString: $0) } ?? "other"
-                sendJSON(503, ["ok": false, "pre_dispatch": true, "jit_owner": owner, "error": "JIT region is currently owned by \(owner); relaunch iDream for CI"], on: conn, connID: connID)
-                return
-            }
-            if henge_tl_ci_jit_total() == 0 || !(JITBootstrap.prewarmed || JITBootstrap.isLive) {
-                sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "JIT prewarm not ready yet"], on: conn, connID: connID)
+            if let error = availabilityError() {
+                sendJSON(503, error, on: conn, connID: connID)
                 return
             }
             if queuedJobs >= Self.maxQueuedJobs {
                 sendJSON(429, ["ok": false, "pre_dispatch": true, "retryable": true, "queue_full": true, "error": "CI worker queue full (max \(Self.maxQueuedJobs) pending jobs)"], on: conn, connID: connID)
                 return
             }
-            guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
-                  let rawPath = json["path"] as? String, !rawPath.isEmpty else {
-                sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Missing 'path' in JSON body"], on: conn, connID: connID)
+            guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid JSON body"], on: conn, connID: connID)
                 return
+            }
+            var commands = [json]
+            var batchTimeout: TimeInterval?
+            var failFast = false
+            if route == "/batch" {
+                let fast = json["fail_fast"] ?? false
+                let budget = json["batch_timeout_sec"] ?? 120
+                let parallel = json["max_parallel"] ?? 1
+                guard let items = json["commands"] as? [[String: Any]], (1...64).contains(items.count),
+                      let flag = fast as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+                      let seconds = budget as? NSNumber, CFGetTypeID(seconds) != CFBooleanGetTypeID(),
+                      let jobs = parallel as? NSNumber, CFGetTypeID(jobs) != CFBooleanGetTypeID(), parallel is Int else {
+                    sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid batch"], on: conn, connID: connID)
+                    return
+                }
+                commands = items
+                failFast = flag.boolValue
+                batchTimeout = min(600, max(1, seconds.doubleValue))
+            }
+            var specs: [RunSpec] = []
+            var seen = Set<String>()
+            var jobPayloadBytes = 0
+            for command in commands {
+                guard let spec = parseRunSpec(command, seen: &seen, payloadBytes: &jobPayloadBytes) else { return }
+                specs.append(spec)
+            }
+            let reqQueueTimeout = (json["queue_timeout_sec"] as? Int).map { min(max($0, 1), Self.maxQueueTimeoutSec) }
+                ?? min(60, Int(batchTimeout ?? Double(specs[0].reqTimeout)))
+            if cancelFlag.cancelled || self.runGeneration != generation || !self.shouldRun {
+                self.closeConnectionLocked(state)
+                return
+            }
+
+            let job = QueuedJob(state: state, specs: specs, payloadBytes: jobPayloadBytes,
+                                queueTimeout: reqQueueTimeout, batchTimeout: batchTimeout, failFast: failFast)
+            activeJobWorkspaces.formUnion(seen)
+            queuedJobs += 1
+            queuedPayloadBytes += jobPayloadBytes
+            queuedJobList[connID] = job
+            pendingQueue.append(job)
+
+            let expiryTimer = DispatchSource.makeTimerSource(queue: self.queue)
+            expiryTimer.schedule(deadline: .now() + .seconds(reqQueueTimeout))
+            expiryTimer.setEventHandler { [weak self, weak job] in
+                guard let self, let job else { return }
+                self.cancelQueuedJobLocked(job, expired: true)
+            }
+            job.expiryTimer = expiryTimer
+            expiryTimer.resume()
+            ensureReceiveLocked(state)
+
+            if !execDraining {
+                execDraining = true
+                execQueue.async { [weak self] in
+                    self?.drainExecQueue()
+                }
+            }
+            return
+        }
+        sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "Unknown endpoint"], on: conn, connID: connID)
+
+        func parseRunSpec(_ json: [String: Any], seen: inout Set<String>, payloadBytes: inout Int) -> RunSpec? {
+            guard let rawPath = json["path"] as? String, !rawPath.isEmpty else {
+                sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Missing 'path' in JSON body"], on: conn, connID: connID)
+                return nil
             }
 
             try? FileManager.default.createDirectory(at: ciRootURL, withIntermediateDirectories: true)
@@ -1353,28 +1396,28 @@ final class CIWorker: ObservableObject {
                   let macAppsRoot = canonicalizePath(docsURL.appendingPathComponent("Mac Apps").path),
                   let supportCanonical = canonicalizePath(supportRootURL.path) else {
                 sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to resolve sandbox roots"], on: conn, connID: connID)
-                return
+                return nil
             }
             let explicitCwd = json["cwd"] as? String
             let defaultIsolatedCwd = "/Documents/CI/jobs/\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
             let rawCwd = (explicitCwd?.isEmpty == false) ? explicitCwd! : defaultIsolatedCwd
             guard let cwdPath = resolveContainedPath(rawCwd, allowedRoots: [ciRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Working directory must reside inside Documents/CI"], on: conn, connID: connID)
-                return
+                return nil
             }
             if cwdPath == jobsRoot {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Working directory cannot be the shared Documents/CI/jobs root"], on: conn, connID: connID)
-                return
+                return nil
             }
             let ownJobDir = jobWorkspaceRoot(cwdPath, jobsRoot: jobsRoot)
-            if let ownJobDir, self.activeJobWorkspaces.contains(ownJobDir) {
+            if let ownJobDir, activeJobWorkspaces.contains(ownJobDir) || !seen.insert(ownJobDir).inserted {
                 sendJSON(409, [
                     "ok": false,
                     "pre_dispatch": true,
                     "workspace_conflict": true,
                     "error": "Job workspace is already owned by another active or queued request"
                 ], on: conn, connID: connID)
-                return
+                return nil
             }
             var effectiveRawPath = rawPath
             var casEntry: String? = nil
@@ -1382,7 +1425,7 @@ final class CIWorker: ObservableObject {
                 let digest = String(rawPath.dropFirst("cas://".count))
                 guard Self.isValidSHA256(digest) else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid cas:// digest"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 casEntry = digest
                 effectiveRawPath = "/Documents/CI/immutable/cas/\(digest)"
@@ -1409,28 +1452,28 @@ final class CIWorker: ObservableObject {
                 if casFD >= 0 { close(casFD) }
                 guard valid else {
                     sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "CAS binary not found or not a regular file"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
             }
             guard let binPath = resolveContainedPath(effectiveRawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
-                return
+                return nil
             }
             if violatesJobsContainment(binPath, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
-                return
+                return nil
             }
             var binSt = stat()
             if casEntry == nil && stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must be a regular file"], on: conn, connID: connID)
-                return
+                return nil
             }
 
             let rawArgs: [String]
             if let presentArgs = json["args"], !(presentArgs is NSNull) {
                 guard let parsedArgs = presentArgs as? [String] else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "'args' must be an array of strings"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 rawArgs = parsedArgs
             } else {
@@ -1438,7 +1481,7 @@ final class CIWorker: ObservableObject {
             }
             if rawArgs.count > Self.maxArgsCount {
                 sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Too many arguments (max \(Self.maxArgsCount))"], on: conn, connID: connID)
-                return
+                return nil
             }
             var extraArgs: [String] = []
             extraArgs.reserveCapacity(rawArgs.count)
@@ -1457,13 +1500,13 @@ final class CIWorker: ObservableObject {
                         usesSharedMutable: &argUsesSharedMutable
                     ) {
                         sendJSON(403, ["ok": false, "pre_dispatch": true, "error": errMsg], on: conn, connID: connID)
-                        return
+                        return nil
                     }
                 }
                 if arg == "/Documents" || arg.hasPrefix("/Documents/") {
                     guard let resolved = resolveContainedPath(arg, allowedRoots: [ciRoot, macAppsRoot]) else {
                         sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
-                        return
+                        return nil
                     }
                     extraArgs.append(resolved)
                 } else if let eqIdx = arg.firstIndex(of: "=") {
@@ -1472,7 +1515,7 @@ final class CIWorker: ObservableObject {
                     if rhs == "/Documents" || rhs.hasPrefix("/Documents/") {
                         guard let resolved = resolveContainedPath(rhs, allowedRoots: [ciRoot, macAppsRoot]) else {
                             sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Argument path escapes Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
-                            return
+                            return nil
                         }
                         extraArgs.append(prefix + resolved)
                     } else {
@@ -1487,7 +1530,7 @@ final class CIWorker: ObservableObject {
             if let presentEnv = json["env"], !(presentEnv is NSNull) {
                 guard let parsedEnv = presentEnv as? [String: String] else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "'env' must be an object mapping strings to strings"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 envMap = parsedEnv
             } else {
@@ -1495,7 +1538,7 @@ final class CIWorker: ObservableObject {
             }
             if envMap.count > Self.maxEnvCount {
                 sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Too many environment variables (max \(Self.maxEnvCount))"], on: conn, connID: connID)
-                return
+                return nil
             }
             let stdinB64 = json["stdin_b64"] as? String
             let stdinStr = json["stdin"] as? String
@@ -1504,16 +1547,16 @@ final class CIWorker: ObservableObject {
             if let rawStdinPath, !rawStdinPath.isEmpty {
                 guard let safeIn = resolveContainedPath(rawStdinPath, allowedRoots: [ciRoot]) else {
                     sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path must reside inside Documents/CI"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 if violatesJobsContainment(safeIn, ownJobDir: ownJobDir, jobsRoot: jobsRoot) {
                     sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path cannot reference Documents/CI/jobs root or another job workspace"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 var inSt = stat()
                 if stat(safeIn, &inSt) == 0 && (inSt.st_mode & S_IFMT) != S_IFREG {
                     sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "stdin_path must be a regular file"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 resolvedStdinPath = safeIn
             }
@@ -1521,7 +1564,7 @@ final class CIWorker: ObservableObject {
             if let stdinB64 {
                 guard let decoded = Data(base64Encoded: stdinB64) else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid base64 in stdin_b64"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 stdinData = decoded
             } else if let stdinStr {
@@ -1532,9 +1575,6 @@ final class CIWorker: ObservableObject {
 
             let reqTimeout = (json["timeout_sec"] as? Int).map { Int32(min(max($0, 1), Int(Self.maxExecTimeoutSec))) }
                 ?? Self.defaultExecTimeoutSec
-            let reqQueueTimeout = (json["queue_timeout_sec"] as? Int).map { min(max($0, 1), Self.maxQueueTimeoutSec) }
-                ?? min(60, Int(reqTimeout))
-            let enqueueUptimeNs = DispatchTime.now().uptimeNanoseconds
             let wantCleanupCwd = (json["cleanup_cwd"] as? Bool) == true || (explicitCwd == nil || explicitCwd?.isEmpty == true)
             let canCleanupCwd = wantCleanupCwd && isWithin(cwdPath, root: jobsRoot) && cwdPath != jobsRoot
 
@@ -1556,19 +1596,19 @@ final class CIWorker: ObservableObject {
                         usesSharedMutable: &usesSharedMutable
                     ) {
                         sendJSON(403, ["ok": false, "pre_dispatch": true, "error": errMsg], on: conn, connID: connID)
-                        return
+                        return nil
                     }
                 }
             }
 
-            let jobPayloadBytes = (stdinData?.count ?? 0)
+            payloadBytes += (stdinData?.count ?? 0)
                 + binPath.utf8.count
                 + cwdPath.utf8.count
                 + resolvedStdinPath.utf8.count
                 + extraArgs.reduce(0) { $0 + $1.utf8.count + 64 }
                 + envMap.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count + 96 }
                 + 4096
-            if self.totalBufferedBytes + self.queuedPayloadBytes + jobPayloadBytes > Self.maxInboundAndQueuedBytes {
+            if self.totalBufferedBytes + self.queuedPayloadBytes + payloadBytes > Self.maxInboundAndQueuedBytes {
                 sendJSON(429, [
                     "ok": false,
                     "pre_dispatch": true,
@@ -1576,7 +1616,7 @@ final class CIWorker: ObservableObject {
                     "queue_full": true,
                     "error": "Queued payload memory budget exceeded"
                 ], on: conn, connID: connID)
-                return
+                return nil
             }
 
             var reqMutableEpoch: UInt64? = nil
@@ -1585,7 +1625,7 @@ final class CIWorker: ObservableObject {
                       CFGetTypeID(num) != CFBooleanGetTypeID(),
                       num.int64Value > 0 else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid 'mutable_epoch' in JSON body"], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 let parsed = num.uint64Value
                 if parsed != self.mutableEpoch {
@@ -1596,7 +1636,7 @@ final class CIWorker: ObservableObject {
                         "mutable_epoch": self.mutableEpoch,
                         "error": "Stale mutable_epoch; fence has advanced"
                     ], on: conn, connID: connID)
-                    return
+                    return nil
                 }
                 reqMutableEpoch = parsed
             } else if usesSharedMutable {
@@ -1607,60 +1647,13 @@ final class CIWorker: ObservableObject {
                     "mutable_epoch": self.mutableEpoch,
                     "error": "Shared mutable /Documents/CI paths require mutable_epoch fence"
                 ], on: conn, connID: connID)
-                return
+                return nil
             }
 
-            if cancelFlag.cancelled || self.runGeneration != generation || !self.shouldRun {
-                self.closeConnectionLocked(state)
-                return
-            }
-
-            let job = QueuedJob(
-                conn: conn,
-                connID: connID,
-                cancelFlag: cancelFlag,
-                generation: generation,
-                enqueueUptimeNs: enqueueUptimeNs,
-                reqQueueTimeout: reqQueueTimeout,
-                reqMutableEpoch: reqMutableEpoch,
-                payloadBytes: jobPayloadBytes,
-                binPath: binPath,
-                cwdPath: cwdPath,
-                ownedJobDir: ownJobDir,
-                canCleanupCwd: canCleanupCwd,
-                resolvedStdinPath: resolvedStdinPath,
-                reqTimeout: reqTimeout,
-                extraArgs: extraArgs,
-                envMap: envMap,
-                stdinData: stdinData
-            )
-            if let ownJobDir {
-                activeJobWorkspaces.insert(ownJobDir)
-            }
-            queuedJobs += 1
-            queuedPayloadBytes += jobPayloadBytes
-            queuedJobList[connID] = job
-            pendingQueue.append(job)
-
-            let expiryTimer = DispatchSource.makeTimerSource(queue: self.queue)
-            expiryTimer.schedule(deadline: .now() + .seconds(reqQueueTimeout))
-            expiryTimer.setEventHandler { [weak self, weak job] in
-                guard let self, let job else { return }
-                self.cancelQueuedJobLocked(job, expired: true)
-            }
-            job.expiryTimer = expiryTimer
-            expiryTimer.resume()
-            ensureReceiveLocked(state)
-
-            if !execDraining {
-                execDraining = true
-                execQueue.async { [weak self] in
-                    self?.drainExecQueue()
-                }
-            }
-            return
+            return RunSpec(binPath: binPath, cwdPath: cwdPath, ownedJobDir: ownJobDir, canCleanupCwd: canCleanupCwd,
+                           resolvedStdinPath: resolvedStdinPath, reqTimeout: reqTimeout, extraArgs: extraArgs,
+                           envMap: envMap, stdinData: stdinData, reqMutableEpoch: reqMutableEpoch)
         }
-        sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "Unknown endpoint"], on: conn, connID: connID)
     }
 
     /// Single FIFO drainer on `execQueue` pulling from `pendingQueue` so cancelled/expired jobs release
@@ -1670,9 +1663,6 @@ final class CIWorker: ObservableObject {
             var nextJob: QueuedJob? = nil
             var rejectStatus = 0
             var rejectBody: [String: Any]? = nil
-            var runArgs: [String] = []
-            var runEnv: [String: String] = [:]
-            var runStdinData: Data? = nil
             var waitSeconds: TimeInterval = 0
             var shouldExit = false
 
@@ -1714,18 +1704,16 @@ final class CIWorker: ObservableObject {
                 if job.cancelFlag.cancelled {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    job.clearPayload()
                     if let st = self.activeConnections[job.connID] {
                         self.closeConnectionLocked(st)
                     } else {
                         job.conn.cancel()
                     }
-                    self.releaseOwnedWorkspaceLocked(job)
+                    job.specs.forEach(self.releaseOwnedWorkspaceLocked)
                 } else if waitedNs > timeoutNs {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    job.clearPayload()
-                    self.releaseOwnedWorkspaceLocked(job)
+                    job.specs.forEach(self.releaseOwnedWorkspaceLocked)
                     rejectStatus = 504
                     rejectBody = [
                         "ok": false,
@@ -1738,8 +1726,7 @@ final class CIWorker: ObservableObject {
                 } else if let reqEpoch = job.reqMutableEpoch, reqEpoch != self.mutableEpoch {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    job.clearPayload()
-                    self.releaseOwnedWorkspaceLocked(job)
+                    job.specs.forEach(self.releaseOwnedWorkspaceLocked)
                     rejectStatus = 409
                     rejectBody = [
                         "ok": false,
@@ -1751,8 +1738,7 @@ final class CIWorker: ObservableObject {
                 } else if self.runGeneration != job.generation || !self.shouldRun {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    job.clearPayload()
-                    self.releaseOwnedWorkspaceLocked(job)
+                    job.specs.forEach(self.releaseOwnedWorkspaceLocked)
                     rejectStatus = 503
                     rejectBody = [
                         "ok": false,
@@ -1760,25 +1746,17 @@ final class CIWorker: ObservableObject {
                         "error": "CI worker stopped before job started"
                     ]
                     nextJob = job
-                } else if henge_tl_ci_wedged() != 0 {
+                } else if let error = self.availabilityError() {
                     job.phase = .finished
                     self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                    job.clearPayload()
-                    self.releaseOwnedWorkspaceLocked(job)
+                    job.specs.forEach(self.releaseOwnedWorkspaceLocked)
                     rejectStatus = 503
-                    rejectBody = [
-                        "ok": false,
-                        "wedged": true,
-                        "error": "CI worker wedged after a timed-out or orphaned guest thread; relaunch iDream"
-                    ]
+                    rejectBody = error
                     nextJob = job
                 } else {
                     job.phase = .running
                     self.activeJobs += 1
-                    runArgs = job.extraArgs
-                    runEnv = job.envMap
-                    runStdinData = job.stdinData
-                    job.clearPayload()
+                    job.state.streaming = job.batchTimeout != nil
                     nextJob = job
                 }
             }
@@ -1797,42 +1775,128 @@ final class CIWorker: ObservableObject {
                 continue
             }
             if let job = nextJob {
-                self.executeRunningJob(job, runArgs: runArgs, runEnv: runEnv, runStdinData: runStdinData)
+                self.executeRunningJob(job)
             }
         }
     }
 
-    private func executeRunningJob(_ job: QueuedJob, runArgs: [String], runEnv: [String: String], runStdinData: Data?) {
+    private func sendPart(_ data: Data, on state: ConnState) -> Bool {
+        let sent = DispatchSemaphore(value: 0)
+        queue.async {
+            guard !state.cancelFlag.cancelled, !state.eof else {
+                self.closeConnectionLocked(state)
+                sent.signal()
+                return
+            }
+            self.sendPreparedLocked(data, on: state.conn, connID: state.connID, state: state, keepAlive: true, partSent: sent)
+        }
+        sent.wait()
+        return queue.sync { !state.cancelFlag.cancelled && !state.eof }
+    }
+
+    private func chunk(_ body: Data) -> Data {
+        var data = Data((String(body.count + 1, radix: 16) + "\r\n").utf8)
+        data.append(body)
+        data.append(contentsOf: "\n\r\n".utf8)
+        return data
+    }
+
+    private func executeRunningJob(_ job: QueuedJob) {
+        let state = job.state
+        var terminal: Data?
         defer {
-            if job.canCleanupCwd && henge_tl_ci_wedged() == 0 {
-                try? FileManager.default.removeItem(atPath: job.cwdPath)
+            if henge_tl_ci_wedged() == 0 {
+                for spec in job.specs where spec.canCleanupCwd {
+                    try? FileManager.default.removeItem(atPath: spec.cwdPath)
+                }
             }
             self.queue.sync {
                 job.phase = .finished
                 self.activeJobs = max(0, self.activeJobs - 1)
                 self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
-                if let dir = job.ownedJobDir {
-                    self.activeJobWorkspaces.remove(dir)
+                for spec in job.specs {
+                    if let dir = spec.ownedJobDir { self.activeJobWorkspaces.remove(dir) }
+                }
+                if let terminal, !state.cancelFlag.cancelled {
+                    self.sendPreparedLocked(terminal, on: job.conn, connID: job.connID, state: state,
+                                            keepAlive: state.currentKeepAlive && henge_tl_ci_wedged() == 0)
                 }
             }
+        }
+        guard let budget = job.batchTimeout else {
+            let spec = job.specs[0]
+            let result = executeRunSpec(spec, timeout: spec.reqTimeout, index: nil)
+            sendRawJSON(result.status, body: result.body, on: job.conn, connID: job.connID, keepAlive: result.wedged ? false : nil)
+            return
+        }
+        let header = queue.sync {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n" +
+            "X-CI-Cache-Epoch: \(cacheEpoch)\r\nConnection: \(state.currentKeepAlive ? "keep-alive" : "close")\r\n\r\n"
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
+        guard sendPart(Data(header.utf8), on: state) else { return }
+        var completed = 0, failed = 0
+        var timedOut = false
+        for (index, spec) in job.specs.enumerated() {
+            guard queue.sync(execute: { !state.cancelFlag.cancelled && !state.eof }) else { return }
+            let remaining = budget - elapsed()
+            guard remaining > 0 else { timedOut = true; break }
+            if index > 0 && availabilityError() != nil { break }
+            let timeout = min(spec.reqTimeout, Int32(remaining.rounded(.up)))
+            let result = autoreleasepool { executeRunSpec(spec, timeout: timeout, index: index) }
+            completed += 1
+            if !result.passed { failed += 1 }
+            timedOut = elapsed() >= budget
+            guard sendPart(chunk(result.body), on: state) else { return }
+            if timedOut || result.wedged || result.status == 503 || (job.failFast && !result.passed) { break }
+        }
+        let used = Int(henge_tl_ci_jit_used())
+        let skipped = job.specs.count - completed
+        let summary: [String: Any] = [
+            "summary": true, "ok": !timedOut && failed == 0 && skipped == 0,
+            "total": job.specs.count, "completed": completed, "failed": failed, "skipped": skipped,
+            "timed_out": timedOut, "duration_ms": elapsed() * 1000,
+            "jit_used_bytes": used, "jit_remaining_bytes": max(0, Int(henge_tl_ci_jit_total()) - used)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: summary) else {
+            queue.sync { self.closeConnectionLocked(state) }
+            return
+        }
+        terminal = chunk(data) + Data("0\r\n\r\n".utf8)
+    }
+
+    private typealias RunResult = (status: Int, body: Data, passed: Bool, wedged: Bool)
+
+    private func executeRunSpec(_ job: RunSpec, timeout: Int32, index: Int?) -> RunResult {
+        func failure(_ status: Int, _ fields: [String: Any]) -> RunResult {
+            var obj = fields
+            if let index {
+                obj["index"] = index
+                obj["exit_code"] = 0
+                obj["duration_ms"] = 0
+                obj["stdout"] = ""
+                obj["stderr"] = ""
+                obj["stdout_truncated"] = false
+                obj["stderr_truncated"] = false
+            }
+            return (status, (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8), false, henge_tl_ci_wedged() != 0)
         }
         do {
             try FileManager.default.createDirectory(atPath: job.cwdPath, withIntermediateDirectories: true)
         } catch {
-            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to create cwd: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
-            return
+            return failure(500, ["ok": false, "pre_dispatch": true, "error": "Failed to create cwd: \(error.localizedDescription)"])
         }
 
         let runID = UUID().uuidString
         var tempInURL: URL? = nil
         var finalInPath = job.resolvedStdinPath
-        if finalInPath.isEmpty, let runStdinData {
+        if finalInPath.isEmpty, let runStdinData = job.stdinData {
             let inURL = FileManager.default.temporaryDirectory.appendingPathComponent("ci-in-\(runID).bin")
             do {
                 try runStdinData.write(to: inURL)
             } catch {
-                self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Failed to write stdin temp file: \(error.localizedDescription)"], on: job.conn, connID: job.connID)
-                return
+                return failure(500, ["ok": false, "pre_dispatch": true, "error": "Failed to write stdin temp file: \(error.localizedDescription)"])
             }
             tempInURL = inURL
             finalInPath = inURL.path
@@ -1842,8 +1906,8 @@ final class CIWorker: ObservableObject {
             if !timedOut, let tempInURL { try? FileManager.default.removeItem(at: tempInURL) }
         }
 
-        let argvStrings = [job.binPath] + runArgs
-        let envStrings = runEnv.map { "\($0.key)=\($0.value)" }
+        let argvStrings = [job.binPath] + job.extraArgs
+        let envStrings = job.envMap.map { "\($0.key)=\($0.value)" }
         let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
         let cEnvp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
         defer {
@@ -1853,13 +1917,11 @@ final class CIWorker: ObservableObject {
             }
         }
         if cArgv.contains(where: { $0 == nil }) || cEnvp.contains(where: { $0 == nil }) {
-            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory duplicating guest argv/envp"], on: job.conn, connID: job.connID)
-            return
+            return failure(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory duplicating guest argv/envp"])
         }
 
         guard let captureBufs = self.acquireCaptureBuffers() else {
-            self.sendJSON(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory allocating capture buffers"], on: job.conn, connID: job.connID)
-            return
+            return failure(500, ["ok": false, "pre_dispatch": true, "error": "Out of memory allocating capture buffers"])
         }
         defer { self.releaseCaptureBuffers(captureBufs, timedOut: timedOut) }
         var capture = HengeCiCapture()
@@ -1879,7 +1941,7 @@ final class CIWorker: ObservableObject {
                     Int32(envStrings.count), evPtr,
                     job.cwdPath,
                     finalInPath.isEmpty ? nil : finalInPath,
-                    job.reqTimeout,
+                    timeout,
                     &capture,
                     &errBuf, errBuf.count
                 )
@@ -1901,7 +1963,7 @@ final class CIWorker: ObservableObject {
         let wedged = henge_tl_ci_wedged() != 0
         let arenaExhausted = (rc == -3)
         if arenaExhausted {
-            self.sendJSON(503, [
+            return failure(503, [
                 "ok": false,
                 "pre_dispatch": true,
                 "arena_exhausted": true,
@@ -1912,8 +1974,7 @@ final class CIWorker: ObservableObject {
                 "jit_total_bytes": jitTotal,
                 "jit_remaining_bytes": jitRemaining,
                 "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
-            ], on: job.conn, connID: job.connID)
-            return
+            ])
         }
         let status = (rc == -2) ? 504 : 200
         var outText = stdoutText
@@ -1922,7 +1983,7 @@ final class CIWorker: ObservableObject {
         var errTrunc = capture.stderr_total > capture.stderr_captured
 
         func makeResultPayload(_ o: String, _ e: String, _ ot: Bool, _ et: Bool) -> [String: Any] {
-            [
+            var obj: [String: Any] = [
                 "ok": rc >= 0 && errText.isEmpty && missingCalled.isEmpty,
                 "exit_code": Int(rc),
                 "duration_ms": (elapsedMs * 100.0).rounded() / 100.0,
@@ -1945,6 +2006,8 @@ final class CIWorker: ObservableObject {
                 "jit_remaining_bytes": jitRemaining,
                 "arena_low": jitTotal > 0 && jitRemaining < Self.arenaLowThresholdBytes
             ]
+            if let index { obj["index"] = index; obj["pre_dispatch"] = false }
+            return obj
         }
 
         // Cap worst-case serialized JSON response strictly within maxSerializedResponseBytes (e.g. 6x escaping of NULs)
@@ -1962,6 +2025,6 @@ final class CIWorker: ObservableObject {
             resultObj = makeResultPayload(outText, errOutText, outTrunc, errTrunc)
             bodyData = (try? JSONSerialization.data(withJSONObject: resultObj, options: [])) ?? Data("{}".utf8)
         }
-        self.sendRawJSON(status, body: bodyData, on: job.conn, connID: job.connID, keepAlive: wedged ? false : nil)
+        return (status, bodyData, rc == 0 && resultObj["ok"] as? Bool == true, wedged)
     }
 }
