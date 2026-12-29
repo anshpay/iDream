@@ -63,7 +63,7 @@ final class CIWorker: ObservableObject {
         let stdout: UnsafeMutableRawPointer
         let stderr: UnsafeMutableRawPointer
         let capacity: Int
-        var stdoutUsed = 0, stderrUsed = 0, leaked = false
+        var leaked = false
         init?(capacity: Int) {
             guard let out = malloc(capacity) else { return nil }
             guard let err = malloc(capacity) else { free(out); return nil }
@@ -71,28 +71,31 @@ final class CIWorker: ObservableObject {
             err.bindMemory(to: UInt8.self, capacity: capacity)
             self.stdout = out; self.stderr = err; self.capacity = capacity
         }
-        func reset() { stdoutUsed = 0; stderrUsed = 0 }
         deinit { if !leaked { free(stdout); free(stderr) } }
     }
 
     private enum ConnPhase { case reading, busy, closed }
 
     private final class ActivePut {
-        let digest, tempPath, finalPath: String
+        let digest, tempName: String
         let expectedLength: Int
         let keepAlive: Bool
-        var fd: Int32, written = 0
+        var dirFD: Int32, fd: Int32, written = 0
         var shaCtx = CC_SHA256_CTX()
-        init(digest: String, tempPath: String, finalPath: String, expectedLength: Int, keepAlive: Bool, fd: Int32) {
-            self.digest = digest; self.tempPath = tempPath; self.finalPath = finalPath
-            self.expectedLength = expectedLength; self.keepAlive = keepAlive; self.fd = fd
+        init(digest: String, tempName: String, expectedLength: Int, keepAlive: Bool, dirFD: Int32, fd: Int32) {
+            self.digest = digest; self.tempName = tempName
+            self.expectedLength = expectedLength; self.keepAlive = keepAlive
+            self.dirFD = dirFD; self.fd = fd
             CC_SHA256_Init(&self.shaCtx)
         }
         func abortAndCleanup() {
             if fd >= 0 { close(fd); fd = -1 }
-            unlink(tempPath)
+            if dirFD >= 0 {
+                _ = unlinkat(dirFD, tempName, 0)
+                close(dirFD); dirFD = -1
+            }
         }
-        deinit { if fd >= 0 { close(fd); unlink(tempPath) } }
+        deinit { abortAndCleanup() }
     }
 
     private final class ConnState {
@@ -212,10 +215,6 @@ final class CIWorker: ObservableObject {
         docsURL.appendingPathComponent("CI", isDirectory: true)
     }
 
-    private var casRootURL: URL {
-        ciRootURL.appendingPathComponent("immutable/cas", isDirectory: true)
-    }
-
     private var supportRootURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("CIWorker", isDirectory: true)
@@ -270,17 +269,33 @@ final class CIWorker: ObservableObject {
         s.count == 64 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
     }
 
+    private func openCASDirFD(create: Bool) -> Int32 {
+        var dirFD = open(docsURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return -1 }
+        for comp in ["CI", "immutable", "cas"] {
+            var nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 && create && errno == ENOENT {
+                if mkdirat(dirFD, comp, 0o755) == 0 || errno == EEXIST {
+                    nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+            }
+            close(dirFD)
+            guard nextFD >= 0 else { return -1 }
+            dirFD = nextFD
+        }
+        return dirFD
+    }
+
     private func acquireCaptureBuffers() -> CaptureBufferPair? {
         capturePoolLock.lock()
         let pooled = capturePool.popLast()
         capturePoolLock.unlock()
-        if let pooled { pooled.reset(); return pooled }
+        if let pooled { return pooled }
         return CaptureBufferPair(capacity: Self.maxOutputBytes)
     }
 
     private func releaseCaptureBuffers(_ pair: CaptureBufferPair, timedOut: Bool) {
         if timedOut { pair.leaked = true; return }
-        pair.reset()
         capturePoolLock.lock()
         if !capturePoolClosed && capturePool.count < Self.maxCapturePoolSize { capturePool.append(pair) }
         capturePoolLock.unlock()
@@ -364,10 +379,25 @@ final class CIWorker: ObservableObject {
                 }
             }
         }
-        if let items = try? fm.contentsOfDirectory(at: casRootURL, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for url in items where url.lastPathComponent.hasPrefix(".tmp-") {
-                if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                   mtime < uploadSafeCutoff { try? fm.removeItem(at: url) }
+        let casFD = openCASDirFD(create: false)
+        if casFD >= 0 {
+            if let dir = fdopendir(casFD) {
+                defer { closedir(dir) }
+                let cutoffSec = uploadSafeCutoff.timeIntervalSince1970
+                while let ent = readdir(dir) {
+                    let name = withUnsafePointer(to: &ent.pointee.d_name) {
+                        $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: ent.pointee.d_name)) { String(cString: $0) }
+                    }
+                    guard name.hasPrefix(".tmp-") else { continue }
+                    var st = stat()
+                    if fstatat(casFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                       (st.st_mode & S_IFMT) == S_IFREG,
+                       TimeInterval(st.st_mtimespec.tv_sec) < cutoffSec {
+                        _ = unlinkat(casFD, name, 0)
+                    }
+                }
+            } else {
+                close(casFD)
             }
         }
         return prunedCI
@@ -613,10 +643,14 @@ final class CIWorker: ObservableObject {
         self.totalBufferedBytes = max(0, self.totalBufferedBytes - dec)
     }
 
-    private func failReadingLocked(_ state: ConnState, _ status: Int, _ msg: String, retryable: Bool = false) {
+    private func failReadingLocked(_ state: ConnState, _ status: Int, _ msg: String, retryable: Bool = false, suppressBody: Bool = false) {
         state.activePut?.abortAndCleanup(); state.activePut = nil
         state.readTimeout?.cancel(); state.readTimeout = nil
         state.phase = .busy
+        if suppressBody {
+            self.sendRawJSON(status, body: Data(), on: state.conn, connID: state.connID, keepAlive: false, contentType: nil, headContentLength: 0)
+            return
+        }
         var obj: [String: Any] = ["ok": false, "pre_dispatch": true, "error": msg]
         if retryable { obj["retryable"] = true }
         self.sendJSON(status, obj, on: state.conn, connID: state.connID, keepAlive: false)
@@ -700,8 +734,8 @@ final class CIWorker: ObservableObject {
         switch self.parseHTTPHead(state.buffer) {
         case .needMoreHeaders:
             ensureReceiveLocked(state)
-        case .invalid(let status, let msg):
-            failReadingLocked(state, status, msg)
+        case .invalid(let status, let msg, let isHead):
+            failReadingLocked(state, status, msg, suppressBody: isHead)
         case .head(let head, let headerEnd):
             if head.method == "PUT" && head.route.hasPrefix("/cas/") {
                 beginCASPutLocked(head, headerEnd: headerEnd, state: state)
@@ -740,14 +774,14 @@ final class CIWorker: ObservableObject {
         guard head.contentLength <= Self.maxCASBytes else {
             failReadingLocked(state, 413, "CAS object exceeds 64 MiB limit"); return
         }
-        guard (try? FileManager.default.createDirectory(at: casRootURL, withIntermediateDirectories: true)) != nil,
-              let casCanonical = canonicalizePath(casRootURL.path) else {
+        let casFD = openCASDirFD(create: true)
+        guard casFD >= 0 else {
             failReadingLocked(state, 500, "Failed to prepare CAS directory"); return
         }
-        let tempPath = casCanonical + "/.tmp-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let finalPath = casCanonical + "/" + digest
-        let fd = open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let tempName = ".tmp-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let fd = openat(casFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
+            close(casFD)
             failReadingLocked(state, 500, "Failed to create CAS temp file"); return
         }
         consumeBufferLocked(state, count: headerEnd)
@@ -755,7 +789,7 @@ final class CIWorker: ObservableObject {
             state.sentContinue = true
             state.conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
         }
-        state.activePut = ActivePut(digest: digest, tempPath: tempPath, finalPath: finalPath, expectedLength: head.contentLength, keepAlive: head.keepAlive, fd: fd)
+        state.activePut = ActivePut(digest: digest, tempName: tempName, expectedLength: head.contentLength, keepAlive: head.keepAlive, dirFD: casFD, fd: fd)
         armReadTimeoutLocked(state)
         feedActivePutLocked(state)
     }
@@ -800,9 +834,11 @@ final class CIWorker: ObservableObject {
         }
         let closeRc = close(put.fd); put.fd = -1
         var exSt = stat()
-        let existed = (lstat(put.finalPath, &exSt) == 0 && (exSt.st_mode & S_IFMT) == S_IFREG)
-        guard closeRc == 0 && rename(put.tempPath, put.finalPath) == 0 else {
-            unlink(put.tempPath)
+        let existed = (fstatat(put.dirFD, put.digest, &exSt, AT_SYMLINK_NOFOLLOW) == 0 && (exSt.st_mode & S_IFMT) == S_IFREG)
+        let renameRc = (closeRc == 0) ? renameat(put.dirFD, put.tempName, put.dirFD, put.digest) : -1
+        if renameRc != 0 { _ = unlinkat(put.dirFD, put.tempName, 0) }
+        close(put.dirFD); put.dirFD = -1
+        guard renameRc == 0 else {
             self.sendJSON(500, ["ok": false, "error": "Failed committing CAS object"], on: state.conn, connID: state.connID, keepAlive: false)
             return
         }
@@ -847,7 +883,7 @@ final class CIWorker: ObservableObject {
     private enum HeadParseResult {
         case needMoreHeaders
         case head(HTTPHead, headerEnd: Int)
-        case invalid(Int, String)
+        case invalid(Int, String, isHead: Bool = false)
     }
 
     private func parseHTTPHead(_ data: Data) -> HeadParseResult {
@@ -874,43 +910,44 @@ final class CIWorker: ObservableObject {
         if method != "GET" && method != "POST" && method != "HEAD" && method != "PUT" {
             return .invalid(405, "Method not allowed")
         }
+        let isHead = (method == "HEAD")
 
         var headers: [String: String] = [:]
         var contentLength = 0
         let singleValueHeaders: Set<String> = ["content-length", "host", "authorization", "content-type"]
         for line in lines.dropFirst() {
             guard !line.isEmpty, let colon = line.firstIndex(of: ":") else {
-                return .invalid(400, "Malformed HTTP header line")
+                return .invalid(400, "Malformed HTTP header line", isHead: isHead)
             }
             let rawKey = line[..<colon]
             guard !rawKey.isEmpty, rawKey.allSatisfy(Self.isHTTPTokenChar) else {
-                return .invalid(400, "Invalid HTTP header name")
+                return .invalid(400, "Invalid HTTP header name", isHead: isHead)
             }
             let key = String(rawKey).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if singleValueHeaders.contains(key) && headers[key] != nil {
-                return .invalid(400, "Duplicate \(key) header")
+                return .invalid(400, "Duplicate \(key) header", isHead: isHead)
             }
             headers[key] = (key == "connection" && headers[key] != nil) ? (headers[key]! + "," + val) : val
         }
         if httpVersion == "HTTP/1.1" && headers["host"] == nil {
-            return .invalid(400, "Missing Host header")
+            return .invalid(400, "Missing Host header", isHead: isHead)
         }
         if headers["origin"] != nil {
-            return .invalid(403, "Cross-origin requests are forbidden")
+            return .invalid(403, "Cross-origin requests are forbidden", isHead: isHead)
         }
         if headers["transfer-encoding"] != nil {
-            return .invalid(501, "Transfer-Encoding is not supported")
+            return .invalid(501, "Transfer-Encoding is not supported", isHead: isHead)
         }
         if let clStr = headers["content-length"] {
             guard !clStr.isEmpty, clStr.allSatisfy({ $0.isASCII && $0.isNumber }),
                   let parsed = Int(clStr), parsed >= 0 else {
-                return .invalid(400, "Invalid Content-Length")
+                return .invalid(400, "Invalid Content-Length", isHead: isHead)
             }
             contentLength = parsed
         }
         if (method == "GET" || method == "HEAD") && contentLength > 0 {
-            return .invalid(400, "\(method) cannot have a request body")
+            return .invalid(400, "\(method) cannot have a request body", isHead: isHead)
         }
         let connTokens = (headers["connection"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         let keepAlive = connTokens.contains("close") ? false : (httpVersion == "HTTP/1.1" || connTokens.contains("keep-alive"))
@@ -1191,9 +1228,11 @@ final class CIWorker: ObservableObject {
             guard Self.isValidSHA256(digest) else {
                 sendRawJSON(400, body: Data(), on: conn, connID: connID, keepAlive: false, contentType: nil, headContentLength: 0); return
             }
+            let casFD = openCASDirFD(create: false)
             var st = stat()
-            if let casCanonical = canonicalizePath(casRootURL.path),
-               lstat(casCanonical + "/" + digest, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+            let found = casFD >= 0 && fstatat(casFD, digest, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+            if casFD >= 0 { close(casFD) }
+            if found {
                 sendRawJSON(200, body: Data(), on: conn, connID: connID, keepAlive: req.keepAlive, contentType: "application/octet-stream", headContentLength: Int(st.st_size))
             } else {
                 sendRawJSON(404, body: Data(), on: conn, connID: connID, keepAlive: req.keepAlive, contentType: nil, headContentLength: 0)
@@ -1338,13 +1377,40 @@ final class CIWorker: ObservableObject {
                 return
             }
             var effectiveRawPath = rawPath
+            var casEntry: String? = nil
             if rawPath.hasPrefix("cas://") {
                 let digest = String(rawPath.dropFirst("cas://".count))
                 guard Self.isValidSHA256(digest) else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid cas:// digest"], on: conn, connID: connID)
                     return
                 }
+                casEntry = digest
                 effectiveRawPath = "/Documents/CI/immutable/cas/\(digest)"
+            } else if !rawPath.contains("\0") {
+                let docsPath = docsURL.path
+                let cand = rawPath.hasPrefix("/Documents/") ? (docsPath + "/" + String(rawPath.dropFirst("/Documents/".count)))
+                    : (rawPath.hasPrefix("/") ? rawPath : (ciRootURL.path + "/" + rawPath))
+                let lexical = URL(fileURLWithPath: cand).standardizedFileURL.path
+                let casPrefixes = [
+                    URL(fileURLWithPath: docsPath + "/CI/immutable/cas").standardizedFileURL.path,
+                    (canonicalizePath(docsPath) ?? docsPath) + "/CI/immutable/cas"
+                ]
+                for pfx in casPrefixes {
+                    if lexical == pfx { casEntry = ""; break }
+                    if lexical.hasPrefix(pfx + "/") { casEntry = String(lexical.dropFirst(pfx.count + 1)); break }
+                }
+            }
+            if let casEntry {
+                let casFD = openCASDirFD(create: false)
+                var casSt = stat()
+                let valid = casFD >= 0 && !casEntry.isEmpty && !casEntry.contains("/")
+                    && fstatat(casFD, casEntry, &casSt, AT_SYMLINK_NOFOLLOW) == 0
+                    && (casSt.st_mode & S_IFMT) == S_IFREG
+                if casFD >= 0 { close(casFD) }
+                guard valid else {
+                    sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "CAS binary not found or not a regular file"], on: conn, connID: connID)
+                    return
+                }
             }
             guard let binPath = resolveContainedPath(effectiveRawPath, allowedRoots: [ciRoot, macAppsRoot]) else {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must reside inside Documents/CI or Documents/Mac Apps"], on: conn, connID: connID)
@@ -1355,12 +1421,7 @@ final class CIWorker: ObservableObject {
                 return
             }
             var binSt = stat()
-            if let casCanonical = canonicalizePath(casRootURL.path), isWithin(binPath, root: casCanonical) {
-                if lstat(binPath, &binSt) != 0 || (binSt.st_mode & S_IFMT) != S_IFREG {
-                    sendJSON(404, ["ok": false, "pre_dispatch": true, "error": "CAS binary not found or not a regular file"], on: conn, connID: connID)
-                    return
-                }
-            } else if stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
+            if casEntry == nil && stat(binPath, &binSt) == 0 && (binSt.st_mode & S_IFMT) != S_IFREG {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Binary path must be a regular file"], on: conn, connID: connID)
                 return
             }
@@ -1828,8 +1889,6 @@ final class CIWorker: ObservableObject {
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let outLen = min(Int(capture.stdout_captured), captureBufs.capacity)
         let errLen = min(Int(capture.stderr_captured), captureBufs.capacity)
-        captureBufs.stdoutUsed = outLen
-        captureBufs.stderrUsed = errLen
         let stdoutText = outLen > 0 ? String(decoding: UnsafeRawBufferPointer(start: captureBufs.stdout, count: outLen), as: UTF8.self) : ""
         let stderrText = errLen > 0 ? String(decoding: UnsafeRawBufferPointer(start: captureBufs.stderr, count: errLen), as: UTF8.self) : ""
         let errText = String(cString: errBuf)
