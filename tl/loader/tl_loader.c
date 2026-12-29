@@ -919,8 +919,107 @@ static void rewrite_exec_segment_arm83(TlImage *im, const TlSeg *g, uint8_t *rx_
     }
 }
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+
+/* dyld_priv.h: the lookup libunwind makes, safe against a concurrent dlclose. */
+struct dyld_unwind_sections {
+    const struct mach_header *mh;
+    const void *dwarf_section;
+    uintptr_t dwarf_section_length;
+    const void *compact_unwind_section;
+    uintptr_t compact_unwind_section_length;
+};
+extern _Bool _dyld_find_unwind_sections(void *addr, struct dyld_unwind_sections *info);
+
+/* The highest end of a main executable segment overlapping [at, end), or 0. Only that image is walked: it is never
+   unloaded. */
+static uintptr_t main_segment_end(uintptr_t at, uintptr_t end) {
+    const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    const uint8_t *p = (const uint8_t *)(mh + 1), *lim = p + mh->sizeofcmds;
+    uintptr_t past = 0;
+    for (uint32_t c = 0; c < mh->ncmds && (size_t)(lim - p) >= sizeof(struct load_command); c++) {
+        const struct load_command *lc = (const void *)p;
+        if (lc->cmdsize < sizeof *lc || lc->cmdsize > (size_t)(lim - p)) break;
+        p += lc->cmdsize;
+        if (lc->cmd != LC_SEGMENT_64 || lc->cmdsize < sizeof(struct segment_command_64)) continue;
+        const struct segment_command_64 *seg = (const void *)lc;
+        if (!seg->vmsize || (!seg->initprot && !seg->maxprot)) continue; /* __PAGEZERO claims nothing */
+        uintptr_t lo = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+        if (slide < 0 ? lo > seg->vmaddr : lo < seg->vmaddr) continue;
+        uintptr_t hi = seg->vmsize > UINTPTR_MAX - lo ? UINTPTR_MAX : lo + (uintptr_t)seg->vmsize;
+        if (at < hi && lo < end && hi > past) past = hi;
+    }
+    return past;
+}
+
+static uintptr_t vm_region_at(uintptr_t at, uintptr_t *start) {
+    vm_address_t r = at;
+    vm_size_t size = 0;
+    natural_t depth = 0;
+    struct vm_region_submap_info_64 info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (vm_region_recurse_64(mach_task_self(), &r, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS ||
+        !size || size > UINTPTR_MAX - r)
+        return 0;
+    if (start) *start = r;
+    return r + size;
+}
+
+/* 0 if no host image claims [at, at + len), else where a search may resume. libunwind asks dyld before the dynamic
+   finder, and dyld claims a segment's whole range, holes unmapped later included. */
+static uintptr_t host_claim_end(uintptr_t at, size_t len) {
+    if (!len || len > UINTPTR_MAX - at) return UINTPTR_MAX;
+    uintptr_t end = at + len, past = main_segment_end(at, end);
+    if (past) return past;
+    struct dyld_unwind_sections u;
+    uintptr_t hit;
+    if (_dyld_find_unwind_sections((void *)at, &u)) hit = at;
+    else if (_dyld_find_unwind_sections((void *)(end - 1), &u)) hit = end - 1;
+    else return 0;
+    uintptr_t r_start = 0, r_end = vm_region_at(hit, &r_start);
+    return r_end > end && r_start <= hit ? r_end : end;
+}
+
+static uintptr_t page_up(uintptr_t a) {
+    uintptr_t mask = (uintptr_t)vm_page_size - 1;
+    return a > UINTPTR_MAX - mask ? 0 : (a + mask) & ~mask;
+}
+
+/* Inaccessible address space for an image, outside every host image. */
+static uint8_t *reserve_image(size_t len) {
+    uintptr_t probe = page_up(main_segment_end(0, UINTPTR_MAX));
+    void *p = mmap((void *)probe, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED || !host_claim_end((uintptr_t)p, len)) return p;
+    munmap(p, len);
+    /* XNU may ignore the hint and keep offering a hole in the executable. vm_allocate at a fixed address, without
+       VM_FLAGS_OVERWRITE, takes only entirely free space. */
+    while (probe) {
+        uintptr_t past = host_claim_end(probe, len);
+        if (!past) {
+            vm_address_t a = probe;
+            if (vm_allocate(mach_task_self(), &a, len, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+                if (vm_protect(mach_task_self(), a, len, FALSE, VM_PROT_NONE) == KERN_SUCCESS) return (uint8_t *)a;
+                vm_deallocate(mach_task_self(), a, len);
+                break;
+            }
+            past = vm_region_at(probe, NULL);
+        }
+        uintptr_t next = past > probe ? page_up(past) : 0;
+        if (next <= probe) break;
+        probe = next;
+    }
+    errno = ENOMEM;
+    return MAP_FAILED;
+}
+#else
+static uint8_t *reserve_image(size_t len) { return mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); }
+#endif
+
 static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
-    uint8_t *base = mmap(NULL, im->vmsize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *base = reserve_image(im->vmsize);
     if (base == MAP_FAILED) { set_err(err, errlen, "%s: no address space (%s)", im->path, strerror(errno)); return -1; }
     im->base = base;
     im->slide = (int64_t)((uint64_t)base - im->vmmin);
@@ -1079,6 +1178,8 @@ static int file_exists(const char *p) {
 /* @executable_path, @loader_path and @rpath against this image and an explicit executable context. */
 static int expand_path_with_exe(const TlImage *im, const TlImage *exe, const char *in, char *out, size_t len) {
     const char *exe_dir = exe ? exe->dir : im->dir;
+    if (!strcmp(in, "@executable_path")) return snprintf(out, len, "%s", exe_dir) < (int)len;
+    if (!strcmp(in, "@loader_path")) return snprintf(out, len, "%s", im->dir) < (int)len;
     if (!strncmp(in, "@executable_path/", 17)) return snprintf(out, len, "%s/%s", exe_dir, in + 17) < (int)len;
     if (!strncmp(in, "@loader_path/", 13)) return snprintf(out, len, "%s/%s", im->dir, in + 13) < (int)len;
     if (!strncmp(in, "@rpath/", 7)) {
