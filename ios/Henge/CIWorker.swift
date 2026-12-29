@@ -5,11 +5,9 @@ import Network
 import Security
 import UIKit
 
-/// Local USB-only HTTP/1.1 CI worker bound strictly to 127.0.0.1:2727.
-/// Reached from a Linux/macOS host over USB via `iproxy -s 127.0.0.1 2727:2727`.
 /// Intended for trusted CI workloads only: native Mach-O binaries execute in-process
 /// inside iDream's iOS sandbox. Requires explicit opt-in (Settings toggle or USB-AFC
-/// marker) and authenticates `POST /run` with a per-device Bearer token stored under
+/// marker) and uses a per-device Bearer token stored under
 /// `Library/Application Support/CIWorker/.token` (outside `Documents/CI`).
 final class CIWorker: ObservableObject {
     static let shared = CIWorker()
@@ -106,6 +104,7 @@ final class CIWorker: ObservableObject {
         let generation: UInt64
         var phase: ConnPhase = .reading
         var streaming = false
+        var networkAuthorized = false
         var buffer = Data()
         var bufferedAccounted = 0
         var receiveInFlight = false, eof = false, sentContinue = false, currentKeepAlive = false
@@ -159,6 +158,40 @@ final class CIWorker: ObservableObject {
     }
 
     private var listener: NWListener?
+    private enum Binding {
+        case loopback, invalid
+        case network(local: Data, peer: Data)
+
+        init(_ arguments: [String]) {
+            func address(_ flag: String, _ value: String) -> Data? {
+                guard value.hasPrefix(flag + "=") else { return nil }
+                let parts = value.dropFirst(flag.count + 1).split(separator: ".", omittingEmptySubsequences: false)
+                let bytes = parts.compactMap { UInt8($0) }
+                guard parts.count == 4, bytes.count == 4, bytes[0] == 100, (64...127).contains(bytes[1]),
+                      bytes.map(String.init).joined(separator: ".") == value.dropFirst(flag.count + 1) else { return nil }
+                return Data(bytes)
+            }
+            let bind = "--ci-bind-address", allow = "--ci-allow-peer"
+            let flags = arguments.filter {
+                let arg = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return arg.hasPrefix(bind) || arg.hasPrefix(allow)
+            }
+            if flags.isEmpty { self = .loopback; return }
+            guard flags.count == 2, let local = flags.compactMap({ address(bind, $0) }).first,
+                  let peer = flags.compactMap({ address(allow, $0) }).first, local != peer else {
+                self = .invalid; return
+            }
+            self = .network(local: local, peer: peer)
+        }
+    }
+
+    private let binding = Binding(ProcessInfo.processInfo.arguments)
+    var networkMode: Bool {
+        if case .loopback = binding { return false }
+        return true
+    }
+    private var monitor: NWPathMonitor?
+    private var boundInterface: NWInterface?
     private var started = false
     private var shouldRun = false
     private var didBootPrune = false
@@ -392,6 +425,7 @@ final class CIWorker: ObservableObject {
 
     func start() {
         queue.async {
+            guard !self.networkMode || self.runGeneration == 0 else { return }
             self.shouldRun = true
             self.startLocked()
         }
@@ -402,8 +436,62 @@ final class CIWorker: ObservableObject {
         self.started = true
         capturePoolLock.lock(); capturePoolClosed = false; capturePoolLock.unlock()
         self.runGeneration &+= 1
+        switch binding {
+        case .invalid:
+            stopNetworkLocked()
+        case .loopback:
+            authToken = loadOrCreateAuthToken()
+            listenLocked(on: .loopback)
+        case let .network(local, _):
+            guard let token = Self.readNetworkToken(at: tokenFileURL),
+                  let address = IPv4Address(local) else { stopNetworkLocked(); return }
+            authToken = token
+            let monitor = NWPathMonitor()
+            self.monitor = monitor
+            monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+                guard let self, let monitor, self.monitor === monitor else { return }
+                guard path.status == .satisfied, let interface = Self.activeInterface(local, on: path),
+                      self.boundInterface == nil || self.boundInterface == interface else {
+                    self.stopNetworkLocked(); return
+                }
+                if self.boundInterface == nil {
+                    self.boundInterface = interface
+                    self.listenLocked(on: address)
+                }
+            }
+            monitor.start(queue: queue)
+        }
+    }
+
+    private static func activeInterface(_ local: Data, on path: NWPath) -> NWInterface? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(first) }
+        var match: NWInterface?
+        let flags = UInt32(IFF_UP | IFF_RUNNING)
+        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let item = entry.pointee
+            guard let addr = item.ifa_addr, addr.pointee.sa_family == AF_INET,
+                  item.ifa_flags & flags == flags else { continue }
+            var ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            guard Data(bytes: &ip, count: 4) == local else { continue }
+            let name = String(cString: item.ifa_name)
+            let index = Int(if_nametoindex(item.ifa_name))
+            guard match == nil, let unit = UInt32(name.dropFirst(4)), name == "utun\(unit)", index > 0,
+                  let interface = path.availableInterfaces.first(where: { $0.index == index && $0.name == name })
+            else { return nil }
+            match = interface
+        }
+        return match
+    }
+
+    private func stopNetworkLocked() {
+        HengeLog.log("ci", "Network CI worker stopped. Check configuration and relaunch.")
+        stopLocked()
+    }
+
+    private func listenLocked(on address: IPv4Address) {
         let gen = self.runGeneration
-        self.authToken = self.loadOrCreateAuthToken()
         var pruned = false
         if !self.didBootPrune {
             self.didBootPrune = true
@@ -416,17 +504,24 @@ final class CIWorker: ObservableObject {
         do {
             let params = NWParameters.tcp
             params.requiredLocalEndpoint = NWEndpoint.hostPort(
-                host: .ipv4(.loopback),
+                host: .ipv4(address),
                 port: NWEndpoint.Port(rawValue: Self.port)!
             )
+            if networkMode {
+                guard let boundInterface else { stopNetworkLocked(); return }
+                params.requiredInterface = boundInterface
+            }
             let listener = try NWListener(using: params)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, self.listener === listener else { return }
                 switch state {
                 case .ready:
-                    HengeLog.log("ci", "CI worker listening on 127.0.0.1:\(Self.port)")
+                    HengeLog.log("ci", self.networkMode ? "Network CI worker listening" : "CI worker listening on 127.0.0.1:\(Self.port)")
                     DispatchQueue.main.async { self.isListening = true }
+                case .waiting where self.networkMode, .cancelled where self.networkMode:
+                    self.stopNetworkLocked()
                 case .failed(let err):
+                    if self.networkMode { self.stopNetworkLocked(); return }
                     HengeLog.log("ci", "CI worker listener failed: \(err)")
                     listener.cancel()
                     self.listener = nil
@@ -452,6 +547,7 @@ final class CIWorker: ObservableObject {
             listener.start(queue: self.queue)
             self.listener = listener
         } catch {
+            if networkMode { stopNetworkLocked(); return }
             HengeLog.log("ci", "CI worker failed to start: \(error)")
             self.started = false
             DispatchQueue.main.async { self.isListening = false }
@@ -468,6 +564,9 @@ final class CIWorker: ObservableObject {
         let wasActive = self.started || self.shouldRun || self.listener != nil
         self.shouldRun = false
         self.runGeneration &+= 1
+        monitor?.cancel()
+        monitor = nil
+        boundInterface = nil
         self.listener?.cancel()
         self.listener = nil
         self.started = false
@@ -495,6 +594,24 @@ final class CIWorker: ObservableObject {
                 self.isListening = false
             }
         }
+    }
+
+    private static func readNetworkToken(at url: URL) -> String? {
+        let dir = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dir >= 0 else { return nil }
+        defer { close(dir) }
+        let fd = openat(dir, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7777 == 0o600, info.st_size == 64 || info.st_size == 65 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 66)
+        let count = read(fd, &bytes, 66)
+        guard count == info.st_size, count == 64 || bytes[64] == 10,
+              let token = String(bytes: bytes.prefix(64), encoding: .ascii),
+              token.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return token
     }
 
     private func loadOrCreateAuthToken() -> String {
@@ -632,6 +749,10 @@ final class CIWorker: ObservableObject {
         state.activePut?.abortAndCleanup(); state.activePut = nil
         state.readTimeout?.cancel(); state.readTimeout = nil
         state.phase = .busy
+        if networkMode && !state.networkAuthorized {
+            sendRawJSON(401, body: Data(), on: state.conn, connID: state.connID, keepAlive: false, contentType: nil)
+            return
+        }
         if suppressBody {
             self.sendRawJSON(status, body: Data(), on: state.conn, connID: state.connID, keepAlive: false, contentType: nil, headContentLength: 0)
             return
@@ -665,6 +786,7 @@ final class CIWorker: ObservableObject {
         state.phase = .reading
         state.streaming = false
         state.sentContinue = false
+        state.networkAuthorized = false
         armReadTimeoutLocked(state)
         processReadBufferLocked(state)
     }
@@ -715,6 +837,7 @@ final class CIWorker: ObservableObject {
 
     private func processReadBufferLocked(_ state: ConnState) {
         guard state.phase == .reading else { return }
+        guard checkPathLocked(state) else { return }
         if state.activePut != nil { feedActivePutLocked(state); return }
         if state.buffer.isEmpty { ensureReceiveLocked(state); return }
         switch self.parseHTTPHead(state.buffer) {
@@ -723,6 +846,10 @@ final class CIWorker: ObservableObject {
         case .invalid(let status, let msg, let isHead):
             failReadingLocked(state, status, msg, suppressBody: isHead)
         case .head(let head, let headerEnd):
+            if networkMode {
+                guard isAuthorized(head.headers) else { failReadingLocked(state, 401, "Unauthorized"); return }
+                state.networkAuthorized = true
+            }
             if head.method == "PUT" && head.route.hasPrefix("/cas/") {
                 beginCASPutLocked(head, headerEnd: headerEnd, state: state)
                 return
@@ -824,6 +951,7 @@ final class CIWorker: ObservableObject {
         let closeRc = close(put.fd); put.fd = -1
         var exSt = stat()
         let existed = (fstatat(put.dirFD, put.digest, &exSt, AT_SYMLINK_NOFOLLOW) == 0 && (exSt.st_mode & S_IFMT) == S_IFREG)
+        guard checkPathLocked(state) else { put.abortAndCleanup(); return }
         let renameRc = (closeRc == 0) ? renameat(put.dirFD, put.tempName, put.dirFD, put.digest) : -1
         if renameRc != 0 { _ = unlinkat(put.dirFD, put.tempName, 0) }
         close(put.dirFD); put.dirFD = -1
@@ -836,17 +964,55 @@ final class CIWorker: ObservableObject {
         ], on: state.conn, connID: state.connID, keepAlive: put.keepAlive)
     }
 
+    private func checkPathLocked(_ state: ConnState, update: NWPath? = nil) -> Bool {
+        guard networkMode else { return true }
+        guard case let .network(local, peer) = binding, let interface = boundInterface,
+              let path = update ?? state.conn.currentPath, path.status == .satisfied,
+              path.availableInterfaces == [interface], path.usesInterfaceType(interface.type),
+              Self.activeInterface(local, on: path) == interface,
+              case let .hostPort(.ipv4(source), port) = path.localEndpoint, port.rawValue == Self.port,
+              source.rawValue == local, source.interface == nil || source.interface == interface,
+              case let .hostPort(.ipv4(remote), _) = path.remoteEndpoint, remote.rawValue == peer,
+              remote.interface == nil || remote.interface == interface else {
+            stopNetworkLocked(); return false
+        }
+        return true
+    }
+
     private func handle(_ conn: NWConnection, generation: UInt64) {
         if generation != self.runGeneration || self.activeConnections.count >= Self.maxActiveConnections {
             conn.cancel(); return
         }
+        if case let .network(_, peer) = binding {
+            guard case let .hostPort(.ipv4(remote), _) = conn.endpoint, remote.rawValue == peer,
+                  activeConnections.count < Self.maxNormalConnections else { conn.cancel(); return }
+        }
         let state = ConnState(conn: conn, generation: generation)
         activeConnections[state.connID] = state
+        if networkMode {
+            armReadTimeoutLocked(state)
+            conn.pathUpdateHandler = { [weak self, weak state] path in
+                guard let self, let state, state.phase != .closed else { return }
+                _ = self.checkPathLocked(state, update: path)
+            }
+            conn.viabilityUpdateHandler = { [weak self, weak state] viable in
+                guard let self, let state, !viable else { return }
+                self.closeConnectionLocked(state)
+            }
+        }
         conn.stateUpdateHandler = { [weak self, weak state] cs in
+            if let self, let state, self.networkMode, state.phase != .closed {
+                switch cs {
+                case .ready: self.startReadingNextRequestLocked(state)
+                case .waiting: self.stopNetworkLocked()
+                default: break
+                }
+            }
             if case .failed = cs, let self, let state { self.closeConnectionLocked(state) }
             else if case .cancelled = cs, let self, let state { self.closeConnectionLocked(state) }
         }
         conn.start(queue: queue)
+        if networkMode { return }
         if self.activeConnections.count > Self.maxNormalConnections {
             state.phase = .busy
             sendJSON(503, ["ok": false, "pre_dispatch": true, "retryable": true, "error": "Too many concurrent connections"], on: conn, connID: state.connID, keepAlive: false)
@@ -994,7 +1160,9 @@ final class CIWorker: ObservableObject {
             let effectiveKA = wantKA && st != nil && !(st?.eof ?? true) && st?.generation == self.runGeneration && self.shouldRun
             var header = "HTTP/1.1 \(status) \(reason)\r\n"
             if let contentType { header += "Content-Type: \(contentType)\r\n" }
-            if !self.cacheEpoch.isEmpty { header += "X-CI-Cache-Epoch: \(self.cacheEpoch)\r\n" }
+            if !self.cacheEpoch.isEmpty && (!self.networkMode || st?.networkAuthorized == true) {
+                header += "X-CI-Cache-Epoch: \(self.cacheEpoch)\r\n"
+            }
             header += "Content-Length: \(headContentLength ?? body.count)\r\nConnection: \(effectiveKA ? "keep-alive" : "close")\r\n\r\n"
             var resp = Data(header.utf8)
             if headContentLength == nil { resp.append(body) }

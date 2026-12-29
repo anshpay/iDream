@@ -261,16 +261,18 @@ struct SettingsView: View {
                     )
                 }
                 .listRowBackground(Desk.card)
-                Section(L10n.text("USB CI Worker")) {
-                    Toggle(L10n.text("Enable USB CI Worker (127.0.0.1:2727)"), isOn: Binding(
+                Section(L10n.text(ciWorker.networkMode ? "Network CI Worker" : "USB CI Worker")) {
+                    Toggle(L10n.text(ciWorker.networkMode ? "Enable Network CI Worker" : "Enable USB CI Worker (127.0.0.1:2727)"), isOn: Binding(
                         get: { ciWorkerEnabled || ciWorker.isEnabled },
                         set: { newVal in
                             ciWorkerEnabled = newVal
                             ciWorker.setEnabled(newVal)
                         }
                     ))
-                    LabeledContent(L10n.text("Status"), value: ciWorker.isListening ? L10n.text("Listening on 127.0.0.1:2727") : L10n.text("Stopped"))
-                    Text(L10n.text("For trusted USB-paired CI workloads only (native binaries run in-process inside iDream's iOS sandbox). Authenticates via Library/Application Support/CIWorker/.token and keeps the screen awake while enabled."))
+                    LabeledContent(L10n.text("Status"), value: ciWorker.isListening ? L10n.text(ciWorker.networkMode ? "Listening on private network" : "Listening on 127.0.0.1:2727") : L10n.text("Stopped"))
+                    Text(L10n.text(ciWorker.networkMode
+                        ? "For trusted workloads only. Native binaries run in-process. Requires a private interface, a permitted peer and a token. Relaunch after stopping."
+                        : "For trusted USB-paired CI workloads only (native binaries run in-process inside iDream's iOS sandbox). Authenticates via Library/Application Support/CIWorker/.token and keeps the screen awake while enabled."))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
