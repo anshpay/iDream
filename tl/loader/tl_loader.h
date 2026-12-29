@@ -15,6 +15,8 @@
    alias; every other segment is ordinary memory placed at the same distance
    from the code as in the file, so PC-relative references still land. */
 
+#define TL_MAX_NS 64
+
 typedef struct TlImage TlImage;
 
 typedef struct TlHost {
@@ -72,7 +74,7 @@ typedef struct TlHost {
     int defer_init;
     /* Reject Mach-O export resolvers (EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) rather than running guest code during binding. */
     int forbid_resolvers;
-    /* Optional per-run environ pointer for ns == 0 (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
+    /* Optional per-run environ pointer (keeps _NSGetEnviron() in sync with shimmed setenv/environ). */
     char ***(*environ_ptr)(void);
     /* Optional fail-closed callback invoked when a guest calls a missing-symbol stub. */
     void (*on_missing_call)(const char *symbol);
@@ -87,6 +89,10 @@ void tl_host_init_region(TlHost *host, void *rx, void *rw, size_t bytes);
 /* Loads the executable at path (thin or universal; the arm64 slice), its
    bundle's frameworks, fixes them up, registers them, and runs their
    initializers. NULL with a reason in err. */
+TlImage *tl_load_in_ns(TlHost *host, const char *path, int ns, char *err, size_t errlen);
+int tl_loading_ns(void);
+void tl_probe_jit_modes(TlHost *host);
+void tl_set_thread_cwd(int dirfd);
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen);
 /* Make NSBundle.mainBundle the guest app's bundle (the folder holding Contents/MacOS/<executable>) for the
    guest's own code; the host (and the system acting for it) keeps its own. 0, or -1. */
@@ -101,12 +107,15 @@ void *tl_main_bundle(void);
 /* Calls the executable's main. */
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
 /* Calls the executable's main while distinguishing loader/OOM failures (*loader_err = 1) from guest exit codes. */
-int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
+int tl_run_main_ex(TlImage *exe, int argc, const char *const *argv, const char *const *envp,
                    int *loader_err, char *err, size_t errlen);
 /* Number of times tl_run_main() has started this image, dirty/reset state, and per-image missing-symbol count. */
 int tl_image_runs(const TlImage *image);
 int tl_image_needs_reset(TlImage *image);
+int tl_reset_ns_dirty(int ns);
 int tl_reset_all_ns0_dirty(void);
+void tl_quiesce_reap_ns(int ns);
+int tl_image_is_cached_ns(const char *path, int ns);
 /* Call only after all guest threads have terminated: clears active execution pins and frees deferred retired images. */
 void tl_quiesce_reap(void);
 int tl_image_is_cached(const char *path);

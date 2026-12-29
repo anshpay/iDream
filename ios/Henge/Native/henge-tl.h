@@ -37,7 +37,8 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
    JIT arena (no_processes + defer_init + fail-closed missing-symbol stubs + recursive snapshot reset), capturing
    stdout and stderr through bounded OS pipes (zero disk capture files). Returns 0..255 guest exit code, -1 on
    setup/load/reset error, -2 on timeout/orphaned threads/hung pipe EOF (sets henge_tl_ci_wedged() == 1),
-   or -3 when JIT arena headroom is below the admission reserve. */
+   -3 when JIT arena headroom is below the admission reserve, or -4 when start_timeout refused the start.
+   start_timeout gives the seconds the program may run, or 0 to not start it; asked while waiting and before the start. */
 typedef struct HengeCiCapture {
     uint8_t *stdout_buf;
     size_t   stdout_cap;
@@ -57,7 +58,7 @@ int henge_tl_run_ci(const char *path,
                     int envc, const char *const *envp,
                     const char *cwd,
                     const char *in_path,
-                    int timeout_sec,
+                    int (*start_timeout)(void *ctx), void *ctx,
                     HengeCiCapture *cap,
                     char *err, size_t errlen);
 size_t henge_tl_ci_jit_used(void);

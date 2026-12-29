@@ -17,6 +17,7 @@
 #include <sys/sysctl.h>
 #include <dispatch/dispatch.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,7 @@ struct TlImage {
     pthread_t init_thread;
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
-    int ns;          /* the "process" it belongs to: 0 the program, 1.. what it started (processes as threads) */
+    int ns;
     dev_t file_dev;
     ino_t file_ino;
     struct timespec file_mtimespec;
@@ -98,8 +99,9 @@ static TlHost *g_host;
 uint64_t tl_missing_data(const char *sym);     /* tl_stubs.m: a stand-in if the name says it is data */
 uint64_t tl_missing_data_any(const char *sym); /* tl_stubs.m: a stand-in for something known to be data */
 void *tl_runtime_lookup(const char *symbol);
-static TlImage *g_images, *g_main;
-#define TL_MAX_NS 64
+static TlImage *g_images;
+#define TL_MAX_IMAGES 2048
+#define TL_MAX_DLOPEN 512
 static TlImage *g_ns_main[TL_MAX_NS]; /* each namespace's executable */
 static int g_loading_ns;              /* the namespace being loaded and bound (under g_lock) */
 static pthread_rwlock_t g_reg_lock = PTHREAD_RWLOCK_INITIALIZER; /* leaf rwlock protecting image registry tables */
@@ -129,21 +131,25 @@ typedef struct TlProc {
     int nexit_watchers;
 } TlProc;
 static TlProc *g_procs[TL_MAX_NS];
-static int g_main_argc; /* the program's own arguments (not its host's), once its main runs */
-static char **g_main_argv;
-static char **g_main_envp;
-static const char **g_main_vec;
-static char **g_main_owned;
-static int g_main_nowned;
-static TlImage *g_order[1024]; /* every image, in the order it was loaded */
+typedef struct {
+    int argc, nowned;
+    char **argv, **envp, **owned;
+    const char **vec, **apple;
+    const char *empty_apple;
+} TlArgs;
+static TlArgs g_ns_args[TL_MAX_NS];
+static TlImage *g_order[TL_MAX_IMAGES];
 static _Atomic int g_norder;
-static TlImage *g_active_dlopen[512]; /* ns == 0 libraries dynamically opened during the current run */
-static int g_nactive_dlopen;
-static TlImage *g_active_exec; /* currently executing ns == 0 main image */
-static uint64_t g_next_image_id; /* monotonic image identity preventing allocator pointer reuse collisions */
-static uint64_t g_ci_run_gen; /* incremented per top-level ns == 0 load for cross-job dlopen binding freshness */
+static TlImage *g_active_dlopen_ns[TL_MAX_NS][TL_MAX_DLOPEN];
+static int g_nactive_dlopen[TL_MAX_NS];
+static TlImage *g_active_exec_ns[TL_MAX_NS];
+static uint64_t g_next_image_id;
+static uint64_t g_ci_run_gen_ns[TL_MAX_NS];
+static int g_unlocked_loads;
 static int g_loading_is_dlopen; /* 1 while load_and_link() is loading a dynamic library (!allow_defer) */
 static _Thread_local int g_in_load_and_link; /* 1 on thread holding g_lock inside load_and_link() */
+int tl_loading_ns(void) { return g_in_load_and_link ? g_loading_ns : 0; }
+
 static TlImage *g_pending[512];
 static int g_npending;
 static TlImage *g_pending_main; /* MH_EXECUTE staged in Phase 1 before registry publication */
@@ -159,6 +165,8 @@ typedef struct TlArenaMark {
 static TlArenaMark g_tx_mark;
 static int g_tx_has_mark;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int quiescent_locked(void);
+static const char *thread_path(const char *path, char *buf);
 
 typedef struct TlVisitSet {
     TlImage *inline_items[128];
@@ -268,7 +276,7 @@ static uint8_t *region_take(size_t bytes) {
     bytes = (bytes + TL_PAGE - 1) & ~(TL_PAGE - 1);
     if (g_host->used + bytes > g_host->size) return NULL;
     uint8_t *p = g_host->rx + g_host->used;
-    g_host->used += bytes;
+    __atomic_store_n(&g_host->used, g_host->used + bytes, __ATOMIC_RELAXED);
     return p;
 }
 
@@ -670,8 +678,6 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
 }
 
 static int map_segments(TlImage *im, char *err, size_t errlen) {
-    if (g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works() ? 1 : 0;
-    if (g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works() ? 1 : 0;
     if (g_code_alias == 1) return map_segments_aliased(im, err, errlen);
     uint8_t *base = region_take(im->vmsize);
     if (!base) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
@@ -708,6 +714,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
                 tl_log("data over the executable region refused (%s): trying data in place", strerror(errno));
                 g_data_inplace = inplace_works() ? 1 : 0;
                 if (g_data_inplace == 1) {
+                    g_code_alias = 0;
                     im->mapped_mode = 2;
                     i--;
                     continue;
@@ -719,11 +726,48 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
             }
             if (p != dst) { set_err(err, errlen, "%s: cannot place segment %s (%s)", im->path, g->name, strerror(errno)); return -1; }
             if (g_code_alias < 0) g_code_alias = 0;
+            if (g_data_inplace < 0) g_data_inplace = 0;
             im->mapped_mode = 3;
             memcpy(dst, im->slice + g->fileoff, copy);
         }
     }
     return 0;
+}
+
+static void probe_jit_modes_locked(void) {
+    if (!g_host || !g_host->rx || g_host->size < TL_PAGE) return;
+    if (g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works() ? 1 : 0;
+    if (g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works() ? 1 : 0;
+    if (g_code_alias < 0 && g_data_inplace < 0) {
+        uint8_t *p = region_take(TL_PAGE);
+        if (!p) return;
+        void *m = mmap(p, TL_PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (m == p) {
+            g_code_alias = 0;
+            g_data_inplace = 0;
+        } else if (errno == EPERM || errno == EACCES) {
+            tl_log("data over the executable region refused (%s): trying data in place", strerror(errno));
+            g_data_inplace = inplace_works() ? 1 : 0;
+            if (g_data_inplace != 1) {
+                tl_log("trying code aliases");
+                g_code_alias = alias_works() ? 1 : 0;
+            }
+        } else {
+            return;
+        }
+    }
+    if (g_code_alias < 0) g_code_alias = 0;
+    if (g_data_inplace < 0) g_data_inplace = 0;
+}
+
+void tl_probe_jit_modes(TlHost *host) {
+    if (!host) return;
+    pthread_mutex_lock(&g_lock);
+    if (quiescent_locked()) {
+        if (g_host != host) g_host = host;
+        probe_jit_modes_locked();
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 /* ---- libraries ---- */
@@ -2288,6 +2332,10 @@ static uint64_t host_symbol(void *handle, const char *install_name, const char *
         void *s = curl_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
+    if ((tl_loading_ns() || g_host->require_snapshot) && !g_host->processes_as_threads && g_host->shim_lookup) {
+        void *s = g_host->shim_lookup(install_name ? install_name : "", sym);
+        if (s) { *found = 1; return (uint64_t)s; }
+    }
     if (!install_name || strstr(install_name, "libSystem") || !strncmp(install_name, "/usr/lib/system/", 16) ||
         strstr(install_name, "/libbsm.") || strstr(install_name, "/libsandbox.")) {
         void *s = tl_runtime_lookup(sym);
@@ -2330,7 +2378,8 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
     if (used_dlopen) *used_dlopen = 0;
     if (used_host) *used_host = 0;
     if (res_err) *res_err = TL_RES_OK;
-    if (g_loading_ns == 0) {
+    if (!g_procs[g_loading_ns]) {
+        TlImage *main = g_ns_main[g_loading_ns];
         TlVisitSet vs;
         visit_init(&vs);
         int rerr = TL_RES_OK;
@@ -2351,8 +2400,8 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
             }
             if (vs.overflow) { if (res_err) *res_err = TL_RES_OOM; visit_free(&vs); *found = 0; return 0; }
         }
-        if (g_main) {
-            v = image_lookup_graph_rec(g_main, sym, found, &vs, &rerr);
+        if (main) {
+            v = image_lookup_graph_rec(main, sym, found, &vs, &rerr);
             if (rerr != TL_RES_OK) { if (res_err) *res_err = rerr; visit_free(&vs); *found = 0; return 0; }
             if (*found) {
                 if (used_main) *used_main = 1;
@@ -2361,8 +2410,8 @@ static uint64_t flat_lookup(TlImage *requester, const char *sym, int *found,
             }
             if (vs.overflow) { if (res_err) *res_err = TL_RES_OOM; visit_free(&vs); *found = 0; return 0; }
         }
-        for (int i = 0; i < g_nactive_dlopen; i++) {
-            v = image_lookup_graph_rec(g_active_dlopen[i], sym, found, &vs, &rerr);
+        for (int i = 0; i < g_nactive_dlopen[g_loading_ns]; i++) {
+            v = image_lookup_graph_rec(g_active_dlopen_ns[g_loading_ns][i], sym, found, &vs, &rerr);
             if (rerr != TL_RES_OK) { if (res_err) *res_err = rerr; visit_free(&vs); *found = 0; return 0; }
             if (*found) {
                 if (used_dlopen) *used_dlopen = 1;
@@ -2390,44 +2439,30 @@ static uint64_t resolve_in_dep_checked(TlImage *im, int ordinal, const char *sym
     *found = 0;
     if (res_err) *res_err = TL_RES_OK;
     if (ordinal == BIND_SPECIAL_DYLIB_SELF) return image_export_checked(im, sym, found, res_err);
+    int track = g_in_load_and_link && !g_procs[im->ns] && im->fmh && im->fmh->filetype != MH_EXECUTE;
     if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE) {
-        if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
+        if (track) {
             im->has_main_bind = 1;
-            im->bound_main_id = g_main ? g_main->image_id : 0;
+            im->bound_main_id = g_ns_main[im->ns] ? g_ns_main[im->ns]->image_id : 0;
         }
         TlImage *m = main_of(im->ns);
         return m ? image_export_checked(m, sym, found, res_err) : 0;
     }
-    if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP) {
-        int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0, rerr = TL_RES_OK;
-        uint64_t v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host, &rerr);
-        if (rerr != TL_RES_OK) { if (res_err) *res_err = rerr; return 0; }
-        if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
-            if (used_pending || used_main || used_dlopen || used_host || !*found) {
-                im->has_main_bind = 1;
-                im->bound_main_id = g_main ? g_main->image_id : 0;
-                if (g_loading_is_dlopen || used_dlopen || used_host || !*found) {
-                    im->has_dlopen_bind = 1;
-                    im->bound_run_gen = g_ci_run_gen;
-                }
-            }
+    if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP || ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
+        uint64_t v;
+        if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
+            v = host_symbol(RTLD_DEFAULT, NULL, sym, found);
+            if (*found) return v;
         }
-        return v;
-    }
-    if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
-        uint64_t v = host_symbol(RTLD_DEFAULT, NULL, sym, found);
-        if (*found) return v;
         int used_pending = 0, used_main = 0, used_dlopen = 0, used_host = 0, rerr = TL_RES_OK;
         v = flat_lookup(im, sym, found, &used_pending, &used_main, &used_dlopen, &used_host, &rerr);
         if (rerr != TL_RES_OK) { if (res_err) *res_err = rerr; return 0; }
-        if (im->ns == 0 && im->fmh && im->fmh->filetype != MH_EXECUTE) {
-            if (used_pending || used_main || used_dlopen || used_host || !*found) {
-                im->has_main_bind = 1;
-                im->bound_main_id = g_main ? g_main->image_id : 0;
-                if (g_loading_is_dlopen || used_dlopen || used_host || !*found) {
-                    im->has_dlopen_bind = 1;
-                    im->bound_run_gen = g_ci_run_gen;
-                }
+        if (track && (used_pending || used_main || used_dlopen || used_host || !*found)) {
+            im->has_main_bind = 1;
+            im->bound_main_id = g_ns_main[im->ns] ? g_ns_main[im->ns]->image_id : 0;
+            if (g_loading_is_dlopen || used_dlopen || used_host || !*found) {
+                im->has_dlopen_bind = 1;
+                im->bound_run_gen = g_ci_run_gen_ns[im->ns];
             }
         }
         return v;
@@ -2856,7 +2891,7 @@ typedef struct TlvDesc {
 
 extern void *tl_tlv_get_addr(TlvDesc *d); /* tl_tlv.S */
 
-static TlImage *g_tlv_images[256];
+static TlImage *g_tlv_images[512];
 static int g_ntlv;
 
 void *tl_tlv_instantiate(TlvDesc *d) {
@@ -3131,16 +3166,16 @@ static int run_one_initializer(TlImage *im) {
     }
     ProgramVars vars = {im->base, _NSGetArgc(), (const char ***)_NSGetArgv(), (const char ***)_NSGetEnviron(),
                         (const char **)_NSGetProgname()};
-    TlProc *proc = im->ns > 0 && im->ns < TL_MAX_NS ? g_procs[im->ns] : NULL;
+    TlArgs *args = &g_ns_args[im->ns];
+    TlProc *proc = g_procs[im->ns];
     if (proc) {
         vars.NXArgcPtr = &proc->argc, vars.NXArgvPtr = (const char ***)&proc->argv, vars.environPtr = (const char ***)&proc->envp;
-    } else if (im->ns == 0 && g_main_argv) {
-        vars.NXArgcPtr = &g_main_argc;
-        vars.NXArgvPtr = (const char ***)&g_main_argv;
-        if (g_main_envp) vars.environPtr = (const char ***)&g_main_envp;
+    } else if (args->argv) {
+        vars.NXArgcPtr = &args->argc;
+        vars.NXArgvPtr = (const char ***)&args->argv;
+        if (args->envp) vars.environPtr = (const char ***)&args->envp;
     }
-    static const char *apple_storage[] = {NULL};
-    const char **apple = apple_storage;
+    const char **apple = args->apple ? args->apple : &args->empty_apple;
     each_section(im, ^(const struct section_64 *sect, uint8_t *addr) {
         uint32_t type = sect->flags & SECTION_TYPE;
         typedef void (*Init)(int, const char **, const char **, const char **, const ProgramVars *);
@@ -3175,17 +3210,21 @@ static int run_initializers_prepared(TlVisitSet *order) {
 /* ---- loading ---- */
 
 static int active_dlopen_contains(const TlImage *im) {
-    for (int i = 0; i < g_nactive_dlopen; i++) {
-        if (g_active_dlopen[i] == im) return 1;
+    for (int i = 0; i < g_nactive_dlopen[im->ns]; i++) {
+        if (g_active_dlopen_ns[im->ns][i] == im) return 1;
     }
     return 0;
 }
 
-static int record_active_dlopen_locked(TlImage *im) {
-    if (!im || im->ns != 0) return 1;
-    if (active_dlopen_contains(im)) return 1;
-    if (g_nactive_dlopen >= (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) return 0;
-    g_active_dlopen[g_nactive_dlopen++] = im;
+static void record_active_dlopen_locked(TlImage *im) {
+    if (!active_dlopen_contains(im) && g_nactive_dlopen[im->ns] < TL_MAX_DLOPEN)
+        g_active_dlopen_ns[im->ns][g_nactive_dlopen[im->ns]++] = im;
+}
+
+static int quiescent_locked(void) {
+    if (g_unlocked_loads) return 0;
+    for (int ns = 0; ns < TL_MAX_NS; ns++)
+        if (g_active_exec_ns[ns]) return 0;
     return 1;
 }
 
@@ -3203,9 +3242,10 @@ static int image_is_pinned_active(const TlImage *target) {
     TlVisitSet vs;
     visit_init(&vs);
     int pinned = 0;
-    if (g_active_exec && reachable_from_rec(g_active_exec, target, &vs)) pinned = 1;
-    for (int i = 0; !pinned && i < g_nactive_dlopen; i++) {
-        if (reachable_from_rec(g_active_dlopen[i], target, &vs)) pinned = 1;
+    int ns = target->ns;
+    if (reachable_from_rec(g_active_exec_ns[ns], target, &vs)) pinned = 1;
+    for (int i = 0; !pinned && i < g_nactive_dlopen[ns]; i++) {
+        if (reachable_from_rec(g_active_dlopen_ns[ns][i], target, &vs)) pinned = 1;
     }
     if (vs.overflow) pinned = 1; /* fail closed on traversal OOM */
     visit_free(&vs);
@@ -3217,9 +3257,10 @@ static int image_is_referenced(TlImage *target) {
     TlVisitSet vs;
     visit_init(&vs);
     int ref = 0;
-    if (g_active_exec && reachable_from_rec(g_active_exec, target, &vs)) ref = 1;
-    for (int i = 0; !ref && i < g_nactive_dlopen; i++) {
-        if (reachable_from_rec(g_active_dlopen[i], target, &vs)) ref = 1;
+    int ns = target->ns;
+    if (reachable_from_rec(g_active_exec_ns[ns], target, &vs)) ref = 1;
+    for (int i = 0; !ref && i < g_nactive_dlopen[ns]; i++) {
+        if (reachable_from_rec(g_active_dlopen_ns[ns][i], target, &vs)) ref = 1;
     }
     for (TlImage *im = g_images; !ref && im; im = im->next) {
         if (im == target) continue;
@@ -3233,7 +3274,6 @@ static int image_is_referenced(TlImage *target) {
 static void unlink_image_reg_locked(TlImage *old) {
     if (!old) return;
     old->in_registry = 0;
-    if (g_main == old) g_main = NULL;
     if (old->ns >= 0 && old->ns < TL_MAX_NS && g_ns_main[old->ns] == old) g_ns_main[old->ns] = NULL;
     TlImage **pp = &g_images;
     while (*pp) {
@@ -3277,7 +3317,7 @@ static void release_image_resources(TlImage *old) {
 }
 
 static void reap_retired_locked(void) {
-    if (!g_retired_images) return;
+    if (!g_retired_images || !quiescent_locked()) return;
     TlImage *list = g_retired_images;
     g_retired_images = NULL;
     g_nretired = 0;
@@ -3294,11 +3334,14 @@ static void reap_retired_locked(void) {
     }
 }
 
-void tl_quiesce_reap(void) {
+void tl_quiesce_reap(void) { tl_quiesce_reap_ns(0); }
+
+void tl_quiesce_reap_ns(int ns) {
+    if ((unsigned)ns >= TL_MAX_NS) return;
     pthread_mutex_lock(&g_lock);
     pthread_rwlock_wrlock(&g_reg_lock);
-    g_active_exec = NULL;
-    g_nactive_dlopen = 0;
+    g_active_exec_ns[ns] = NULL;
+    g_nactive_dlopen[ns] = 0;
     pthread_rwlock_unlock(&g_reg_lock);
     reap_retired_locked();
     pthread_mutex_unlock(&g_lock);
@@ -3318,7 +3361,7 @@ static void detach_and_release_batch(TlImage **cands, int n) {
     for (int i = 0; i < n; i++) {
         keep[i] = (cands[i] && image_is_referenced(cands[i])) ? 1 : 0;
     }
-    if (g_active_exec != NULL) {
+    if (!quiescent_locked()) {
         for (int i = 0; i < n; i++) {
             if (cands[i] && !keep[i]) {
                 if (cands[i]->base == NULL && !cands[i]->in_registry) {
@@ -3359,8 +3402,8 @@ static int image_entry_fresh(const TlImage *im, const TlImage *expected_main, ui
     if (g_host && g_host->require_snapshot && !im->has_clean_snap) return 0;
     if (!image_file_matches(im)) return 0;
     uint64_t expected_main_id = expected_main ? expected_main->image_id : 0;
-    if (im->ns == 0 && im->has_main_bind && im->bound_main_id != expected_main_id) return 0;
-    if (im->ns == 0 && im->has_dlopen_bind && im->bound_run_gen != expected_run_gen) return 0;
+    if (im->has_main_bind && im->bound_main_id != expected_main_id) return 0;
+    if (im->has_dlopen_bind && im->bound_run_gen != expected_run_gen) return 0;
     for (int i = 0; i < im->ndeps; i++) {
         const TlDep *dep = &im->deps[i];
         if (!dep->install_name || dep->install_name[0] != '@') continue;
@@ -3421,20 +3464,19 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     }
     TlImage *stale = NULL;
     const TlImage *stale_expected_main = NULL;
-    const TlImage *cur_main = (g_pending_main && g_pending_main->ns == g_loading_ns) ? g_pending_main : g_main;
+    const TlImage *cur_main = (g_pending_main && g_pending_main->ns == g_loading_ns) ? g_pending_main : g_ns_main[g_loading_ns];
     for (TlImage *im = g_images; im; im = im->next) {
         if (!strcmp(im->path, path) && im->ns == g_loading_ns) {
             const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : cur_main;
             TlVisitSet vs;
             visit_init(&vs);
-            int fresh = image_tree_fresh_rec(im, expected_main, g_ci_run_gen, &vs);
+            int fresh = image_tree_fresh_rec(im, expected_main, g_ci_run_gen_ns[g_loading_ns], &vs);
             visit_free(&vs);
             if (fresh) {
                 if (im->fmh && im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
                     if (!g_pending_main) g_pending_main = im;
                     pthread_rwlock_wrlock(&g_reg_lock);
                     if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
-                    if (im->ns == 0) g_main = im;
                     pthread_rwlock_unlock(&g_reg_lock);
                 }
                 return im;
@@ -3448,7 +3490,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
         TlVisitSet vs_d, to_evict;
         visit_init(&vs_d);
         visit_init(&to_evict);
-        (void)collect_stale_tree_rec(stale, stale_expected_main, g_ci_run_gen, &vs_d, &to_evict);
+        (void)collect_stale_tree_rec(stale, stale_expected_main, g_ci_run_gen_ns[g_loading_ns], &vs_d, &to_evict);
         (void)visit_mark(&to_evict, stale);
         if (vs_d.overflow || to_evict.overflow) {
             visit_free(&vs_d);
@@ -3468,7 +3510,7 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
         visit_free(&vs_d);
         visit_free(&to_evict);
     }
-    if (g_active_exec != NULL && g_nretired >= TL_MAX_RETIRED_PER_RUN) {
+    if (!quiescent_locked() && g_nretired >= TL_MAX_RETIRED_PER_RUN) {
         set_err(err, errlen, "too many retired/failed dynamic loads in one run (%d)", g_nretired);
         return NULL;
     }
@@ -3613,14 +3655,14 @@ static void rollback_pending_locked(void) {
     g_pending_main = NULL;
 
     /* Reclaim JIT arena reservation if every mapped segment in this failed transaction can be cleanly restored. */
-    int can_rewind = g_tx_has_mark && g_active_exec == NULL &&
+    int can_rewind = g_tx_has_mark && quiescent_locked() &&
                      g_data_inplace == g_tx_mark.saved_inplace &&
                      g_code_alias == g_tx_mark.saved_alias;
     for (int i = 0; i < n; i++) {
         TlImage *im = batch[i];
         if (!im || !im->base || im->mapped_mode == 0) continue;
         if (im->mapped_mode == 1) {
-            if (g_active_exec == NULL) {
+            if (quiescent_locked()) {
                 munmap(im->base, im->vmsize);
                 im->base = NULL;
             } else {
@@ -3645,7 +3687,7 @@ static void rollback_pending_locked(void) {
     }
     rollback_batch(batch, n);
     if (can_rewind && g_host) {
-        g_host->used = g_tx_mark.used;
+        __atomic_store_n(&g_host->used, g_tx_mark.used, __ATOMIC_RELAXED);
         g_stub_page = g_tx_mark.stub_page;
         g_stub_end = g_tx_mark.stub_end;
         g_stub_next = g_tx_mark.stub_next;
@@ -3683,13 +3725,17 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     g_tx_has_mark = 0;
     g_loading_ns = ns;
     g_loading_is_dlopen = !allow_defer;
-    if (allow_defer && ns == 0) {
+    if (allow_defer) {
+        if (ns && g_active_exec_ns[ns]) {
+            set_err(err, errlen, "namespace is still executing");
+            return NULL;
+        }
         pthread_rwlock_wrlock(&g_reg_lock);
-        g_nactive_dlopen = 0;
-        g_active_exec = NULL;
+        g_nactive_dlopen[ns] = 0;
+        if (!ns) g_active_exec_ns[0] = NULL;
         pthread_rwlock_unlock(&g_reg_lock);
         reap_retired_locked();
-        g_ci_run_gen++;
+        g_ci_run_gen_ns[ns]++;
     }
     char real[PATH_MAX];
     if (!realpath(path, real)) {
@@ -3705,7 +3751,7 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         rollback_pending_locked();
         return NULL;
     }
-    if (allow_defer && ns == 0 && !exe->has_main) {
+    if (allow_defer && !exe->has_main) {
         set_err(err, errlen, "%s: executable has no main entry point", exe->path);
         rollback_pending_locked();
         return NULL;
@@ -3737,15 +3783,15 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         rollback_pending_locked();
         return NULL;
     }
-    if (!allow_defer && ns == 0) {
+    if (!allow_defer && !g_procs[ns]) {
         int need = 0;
         if (exe && !active_dlopen_contains(exe)) need++;
         for (int i = 0; i < n; i++) {
             if (batch[i] != exe && !active_dlopen_contains(batch[i])) need++;
         }
-        if (g_nactive_dlopen + need > (int)(sizeof g_active_dlopen / sizeof *g_active_dlopen)) {
+        if (g_nactive_dlopen[ns] + need > TL_MAX_DLOPEN) {
             set_err(err, errlen, "active dynamic library registry capacity exceeded (%d/%zu)",
-                    g_nactive_dlopen + need, sizeof g_active_dlopen / sizeof *g_active_dlopen);
+                    g_nactive_dlopen[ns] + need, (size_t)TL_MAX_DLOPEN);
             visit_free(init_order);
             rollback_pending_locked();
             return NULL;
@@ -3816,6 +3862,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     };
     g_tx_has_mark = 1;
 
+    if (n && g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works();
+    if (n && g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works();
     for (int i = 0; i < n; i++) {
         if (map_segments(batch[i], err, errlen)) {
             visit_free(init_order);
@@ -3825,12 +3873,12 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         if (g_host->verbose) tl_log("mapped %s at %p (%#llx bytes)", batch[i]->path, batch[i]->base, (unsigned long long)batch[i]->vmsize);
     }
     if (n > 0) {
+        if ((g_code_alias < 0 || g_data_inplace < 0) && quiescent_locked()) probe_jit_modes_locked();
         pthread_rwlock_wrlock(&g_reg_lock);
         for (int i = 0; i < n; i++) {
             TlImage *im = batch[i];
             if (im->fmh->filetype == MH_EXECUTE && !g_loading_is_dlopen) {
                 if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
-                if (im->ns == 0) g_main = im;
             }
             im->in_registry = 1;
             im->next = g_images;
@@ -3897,14 +3945,14 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     if (nobjc && objc_map) objc_map((unsigned)nobjc, paths, mhs);
     pthread_rwlock_wrlock(&g_reg_lock);
     for (int i = 0; i < n; i++) batch[i]->linked = 1;
-    if (!allow_defer && ns == 0) {
+    if (!allow_defer && !g_procs[ns]) {
         if (exe) {
             exe->dlopened = 1;
-            (void)record_active_dlopen_locked(exe);
+            record_active_dlopen_locked(exe);
         }
         for (int i = 0; i < n; i++) {
             batch[i]->dlopened = 1;
-            (void)record_active_dlopen_locked(batch[i]);
+            record_active_dlopen_locked(batch[i]);
         }
     }
     pthread_rwlock_unlock(&g_reg_lock);
@@ -3915,8 +3963,15 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     return exe;
 }
 
-/* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
-static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *err, size_t errlen) {
+static void finish_load(void *arg) {
+    if (!*(int *)arg) return;
+    pthread_mutex_lock(&g_lock);
+    g_unlocked_loads--;
+    reap_retired_locked();
+    pthread_mutex_unlock(&g_lock);
+}
+
+static TlImage *load_and_link(TlHost *host, const char *path, int ns, char *err, size_t errlen) {
     if (g_in_load_and_link) {
         set_err(err, errlen, "%s: reentrant dynamic load during active image binding is not supported",
                 path ? path : "(null)");
@@ -3929,26 +3984,39 @@ static TlImage *load_and_link(const char *path, int ns, int allow_defer, char *e
     TlLoadTx tx = {.committed = 0, .old_cancel = PTHREAD_CANCEL_ENABLE, .init_order = &init_order};
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &tx.old_cancel);
     pthread_mutex_lock(&g_lock);
+    if (host && g_host != host) {
+        if (!quiescent_locked()) {
+            pthread_mutex_unlock(&g_lock);
+            pthread_setcancelstate(tx.old_cancel, NULL);
+            set_err(err, errlen, "another host is active");
+            return NULL;
+        }
+        g_host = host;
+    }
+    if (host) g_reexport_depth = 0;
     g_in_load_and_link = 1;
+    pthread_cleanup_push(finish_load, &run_init);
     pthread_cleanup_push(load_tx_cleanup, &tx);
-    exe = load_and_link_locked(path, ns, allow_defer, &init_order, &run_init, err, errlen);
+    exe = load_and_link_locked(path, ns, host != NULL, &init_order, &run_init, err, errlen);
     if (exe) tx.committed = 1;
+    if (run_init) g_unlocked_loads++;
     pthread_cleanup_pop(1);
     if (exe && run_init) {
         if (run_initializers_prepared(&init_order) != 0) {
             set_err(err, errlen, "%s: initializer interrupted or failed", exe->path);
-            return NULL;
+            exe = NULL;
         }
     } else {
         visit_free(&init_order);
     }
+    pthread_cleanup_pop(1);
     return exe;
 }
 
 static void reset_image_rec(TlImage *im, TlVisitSet *vs) {
     if (!visit_mark(vs, im)) return;
     for (int i = 0; i < im->ndeps; i++)
-        if (im->deps[i].tl) reset_image_rec(im->deps[i].tl, vs);
+        if (im->deps[i].tl && im->deps[i].tl->ns == im->ns) reset_image_rec(im->deps[i].tl, vs);
     if (im->has_clean_snap) {
         for (int i = 0; i < im->nsegs; i++) {
             if (im->clean_segs[i]) {
@@ -4004,18 +4072,20 @@ int tl_image_missing_count(TlImage *im) {
     return n;
 }
 
-int tl_image_is_cached(const char *path) {
-    if (!path) return 0;
+int tl_image_is_cached(const char *path) { return tl_image_is_cached_ns(path, 0); }
+
+int tl_image_is_cached_ns(const char *path, int ns) {
+    if (!path || (unsigned)ns >= TL_MAX_NS) return 0;
     char real[PATH_MAX];
     if (!realpath(path, real)) return 0;
     pthread_mutex_lock(&g_lock);
     int cached = 0;
     for (TlImage *im = g_images; im; im = im->next) {
-        if (im->ns == 0 && !strcmp(im->path, real)) {
-            const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : g_main;
+        if (im->ns == ns && !strcmp(im->path, real)) {
+            const TlImage *expected_main = (im->fmh && im->fmh->filetype == MH_EXECUTE) ? im : g_ns_main[ns];
             TlVisitSet vs;
             visit_init(&vs);
-            cached = image_tree_fresh_rec(im, expected_main, g_ci_run_gen + 1, &vs);
+            cached = image_tree_fresh_rec(im, expected_main, g_ci_run_gen_ns[ns] + 1, &vs);
             visit_free(&vs);
             break;
         }
@@ -4036,64 +4106,67 @@ int tl_image_needs_reset(TlImage *im) {
     return dirty;
 }
 
-int tl_reset_all_ns0_dirty(void) {
-    pthread_mutex_lock(&g_lock);
-    int n = g_norder;
+int tl_reset_all_ns0_dirty(void) { return tl_reset_ns_dirty(0); }
+
+int tl_reset_ns_dirty(int ns) {
+    if ((unsigned)ns >= TL_MAX_NS) return 0;
+    TlImage *dirty[TL_MAX_IMAGES];
+    int count = 0;
     TlVisitSet vs_dirty, vs_check;
     visit_init(&vs_dirty);
     visit_init(&vs_check);
     int ok = 1;
-    for (int i = 0; ok && i < n; i++) {
+    pthread_mutex_lock(&g_lock);
+    if (ns && g_active_exec_ns[ns]) ok = 0;
+    for (int i = 0; ok && i < g_norder; i++) {
         TlImage *o = g_order[i];
-        if (o && o->ns == 0) {
-            int needs = image_needs_reset_rec(o, &vs_dirty);
-            if (vs_dirty.overflow || (needs && !image_can_reset_rec(o, &vs_check))) ok = 0;
+        if (o->ns == ns && image_needs_reset_rec(o, &vs_dirty)) {
+            ok = image_can_reset_rec(o, &vs_check);
+            dirty[count++] = o;
         }
     }
     if (vs_dirty.overflow || vs_check.overflow) ok = 0;
     visit_free(&vs_dirty);
     visit_free(&vs_check);
-    if (!ok) {
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    TlVisitSet vs_dirty2, vs_reset;
-    visit_init(&vs_dirty2);
-    visit_init(&vs_reset);
-    for (int i = 0; i < n; i++) {
-        TlImage *o = g_order[i];
-        if (o && o->ns == 0 && image_needs_reset_rec(o, &vs_dirty2)) {
-            reset_image_rec(o, &vs_reset);
-        }
-    }
-    int reset_ok = !(vs_dirty2.overflow || vs_reset.overflow);
-    visit_free(&vs_dirty2);
-    visit_free(&vs_reset);
+    /* The caller owns this namespace until quiescence. Pin metadata across unlocked copies. */
+    int copying = ok && count;
+    if (copying) g_unlocked_loads++;
     pthread_mutex_unlock(&g_lock);
-    return reset_ok;
+    if (!copying) return ok;
+    TlVisitSet reset;
+    visit_init(&reset);
+    for (int i = 0; i < count; i++) reset_image_rec(dirty[i], &reset);
+    ok = !reset.overflow;
+    visit_free(&reset);
+    finish_load(&copying);
+    return ok;
 }
 
 TlImage *tl_load(TlHost *host, const char *path, char *err, size_t errlen) {
-    if (!g_in_load_and_link) {
-        g_host = host;
-        g_reexport_depth = 0;
+    return tl_load_in_ns(host, path, 0, err, errlen);
+}
+
+TlImage *tl_load_in_ns(TlHost *host, const char *path, int ns, char *err, size_t errlen) {
+    if (!host || !path || (unsigned)ns >= TL_MAX_NS || (ns && host->processes_as_threads)) {
+        set_err(err, errlen, "invalid host, path or namespace");
+        return NULL;
     }
-    return load_and_link(path, 0, 1, err, errlen);
+    return load_and_link(host, path, ns, err, errlen);
 }
 
 TlImage *tl_load_library(const char *path, char *err, size_t errlen) {
     if (!g_host) { set_err(err, errlen, "nothing loaded yet"); return NULL; }
-    return load_and_link(path, 0, 0, err, errlen);
+    return load_and_link(NULL, path, 0, err, errlen);
 }
 
 static TlImage *load_library_in(const char *path, int ns, char *err, size_t errlen) {
     if (!g_host) { set_err(err, errlen, "nothing loaded yet"); return NULL; }
-    return load_and_link(path, ns, 0, err, errlen);
+    return load_and_link(NULL, path, ns, err, errlen);
 }
 
 extern char **environ;
 
-int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
+int tl_run_main_ex(TlImage *exe, int argc, const char *const *argv, const char *const *envp,
                    int *loader_err, char *err, size_t errlen) {
     if (loader_err) *loader_err = 0;
     if (!exe || !exe->has_main) {
@@ -4116,7 +4189,9 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
     /* As the kernel lays a program's start out: argv, NULL, the environment, NULL, the "apple" strings, NULL, in one
        vector. Go's runtime walks past argv's end for the environment and the executable's path; given argv alone it
        read whatever followed (no environment, then a crash on a bad path). An empty environment is this process's. */
-    const char **env = envp && envp[0] ? envp : (const char **)environ;
+    int ns = exe->ns;
+    int child = g_procs[ns] != NULL;
+    const char *const *env = envp && ((ns && !child) || envp[0]) ? envp : (const char **)environ;
     int ne = 0;
     while (env && env[ne]) ne++;
     const char **v = calloc((size_t)argc + (size_t)ne + 4, sizeof *v);
@@ -4146,22 +4221,17 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
     if (asprintf(&exe_path, "executable_path=%s", exe->path) <= 0 || !exe_path) goto oom;
     owned[nowned++] = exe_path;
     v[argc + ne + 2] = exe_path;
-    if (exe->ns == 0) {
-        for (int i = 0; i < g_main_nowned; i++) free(g_main_owned[i]);
-        free(g_main_owned);
-        free(g_main_vec);
-        g_main_vec = v;
-        g_main_owned = owned;
-        g_main_nowned = nowned;
-        g_main_argc = argc;
-        g_main_argv = (char **)v;
-        g_main_envp = (char **)(v + argc + 1);
+    if (!child) {
+        TlArgs *args = &g_ns_args[ns];
+        for (int i = 0; i < args->nowned; i++) free(args->owned[i]);
+        free(args->owned);
+        free(args->vec);
+        *args = (TlArgs){.argc = argc, .argv = (char **)v, .envp = (char **)(v + argc + 1),
+                         .vec = v, .owned = owned, .nowned = nowned, .apple = v + argc + ne + 2};
         pthread_mutex_lock(&g_lock);
         pthread_rwlock_wrlock(&g_reg_lock);
-        g_main = exe;
-        g_ns_main[0] = exe;
-        g_nactive_dlopen = 0;
-        g_active_exec = exe;
+        g_ns_main[ns] = exe;
+        g_active_exec_ns[ns] = exe;
         pthread_rwlock_unlock(&g_reg_lock);
         pthread_mutex_unlock(&g_lock);
     }
@@ -4169,7 +4239,7 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
     exe->run_count++;
     if (g_host && g_host->defer_init) {
         if (run_initializers_prepared(&init_order) != 0) {
-            if (exe->ns != 0) {
+            if (child) {
                 for (int i = 0; i < nowned; i++) free(owned[i]);
                 free(owned);
                 free(v);
@@ -4183,7 +4253,7 @@ int tl_run_main_ex(TlImage *exe, int argc, const char **argv, const char **envp,
     }
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     int rc = entry(argc, v, v + argc + 1, v + argc + ne + 2);
-    if (exe->ns != 0) {
+    if (child) {
         for (int i = 0; i < nowned; i++) free(owned[i]);
         free(owned);
         free(v);
@@ -4299,6 +4369,10 @@ static void *rt_dlopen(const char *path, int mode) {
         }
         path = expanded;
         if (cp_trace) tl_log("dlopen trace: expanded=%s", path);
+    } else if (path[0] != '/' && strchr(path, '/')) {
+        const char *resolved = thread_path(path, expanded);
+        if (!resolved) { rt_set_dlerror("cannot find %s", path); return NULL; }
+        path = resolved;
     }
     if (!is_system_path(path)) {
         struct stat st;
@@ -4386,8 +4460,13 @@ static void *rt_dlsym(void *handle, const char *name) {
         if (!s) rt_set_dlerror("%s: symbol not found", name);
         return s;
     }
+    int ns = ns_of(__builtin_return_address(0));
     TlImage *im = as_image(handle);
     if (im) {
+        if (im->ns != ns && !g_host->processes_as_threads) {
+            rt_set_dlerror("invalid image handle");
+            return NULL;
+        }
         if (name && im->path && strstr(im->path, "libGameServicesSteam")) {
             static int dlsym_gss_n;
             if (dlsym_gss_n < 64) { dlsym_gss_n++; tl_log("dlsym gss: %s", name); }
@@ -4400,7 +4479,6 @@ static void *rt_dlsym(void *handle, const char *name) {
         return NULL;
     }
     if (handle == RTLD_DEFAULT || handle == RTLD_NEXT || handle == RTLD_SELF || handle == RTLD_MAIN_ONLY) {
-        int ns = ns_of(__builtin_return_address(0));
         if (handle == RTLD_MAIN_ONLY) {
             TlImage *m = main_of(ns);
             if (m) {
@@ -4412,21 +4490,21 @@ static void *rt_dlsym(void *handle, const char *name) {
             return NULL;
         }
         TlImage *snap_main = NULL;
-        TlImage *dls[512];
+        TlImage *dls[TL_MAX_DLOPEN];
         int ndl = 0;
-        TlImage *ord[1024];
+        TlImage *ord[TL_MAX_IMAGES];
         int nord = 0;
         pthread_rwlock_rdlock(&g_reg_lock);
-        snap_main = g_main;
-        ndl = g_nactive_dlopen;
-        if (ndl > 512) ndl = 512;
-        for (int i = 0; i < ndl; i++) dls[i] = g_active_dlopen[i];
-        nord = g_norder;
-        if (nord > 1024) nord = 1024;
-        for (int i = 0; i < nord; i++) ord[i] = g_order[i];
+        snap_main = g_ns_main[ns];
+        ndl = g_nactive_dlopen[ns];
+        for (int i = 0; i < ndl; i++) dls[i] = g_active_dlopen_ns[ns][i];
+        if (g_host->processes_as_threads || !snap_main) {
+            for (int i = 0; i < g_norder; i++)
+                if (g_host->processes_as_threads || g_order[i]->ns == ns) ord[nord++] = g_order[i];
+        }
         pthread_rwlock_unlock(&g_reg_lock);
 
-        if (ns == 0 && snap_main) {
+        if (!g_procs[ns] && snap_main) {
             TlVisitSet vs;
             visit_init(&vs);
             uint64_t v = image_lookup_graph_rec(snap_main, sym, &found, &vs, &rerr);
@@ -4531,24 +4609,35 @@ static const struct mach_header *rt_NSGetMachExecuteHeader(void) {
 
 /* The image list: the program in place of the host's main executable, then the host's libraries, then the
    program's own libraries in load order. */
-static uint32_t rt_dyld_image_count(void) {
-    pthread_rwlock_rdlock(&g_reg_lock);
-    int guests = g_norder;
-    pthread_rwlock_unlock(&g_reg_lock);
-    return _dyld_image_count() + (uint32_t)(guests > 0 ? guests - 1 : 0);
+static int guest_visible(int ns, int j) {
+    if (g_host->processes_as_threads) return j != 0;
+    return g_order[j]->ns == ns && g_order[j] != g_ns_main[ns];
 }
 
-static TlImage *guest_at_reg_locked(uint32_t i) {
+static uint32_t rt_dyld_image_count(void) {
+    int ns = ns_of(__builtin_return_address(0));
+    pthread_rwlock_rdlock(&g_reg_lock);
+    uint32_t guests = 0;
+    for (int j = 0; j < g_norder; j++)
+        if (guest_visible(ns, j)) guests++;
+    pthread_rwlock_unlock(&g_reg_lock);
+    return _dyld_image_count() + guests;
+}
+
+static TlImage *guest_at_reg_locked(uint32_t i, int ns) {
     uint32_t host = _dyld_image_count();
-    if (i == 0) return g_main;
+    if (i == 0) return g_ns_main[g_host->processes_as_threads ? 0 : ns];
     if (i < host) return NULL;
-    uint32_t k = i - host + 1; /* g_order[0] is the main program */
-    return k < (uint32_t)g_norder ? g_order[k] : NULL;
+    uint32_t k = i - host;
+    for (int j = 0; j < g_norder; j++)
+        if (guest_visible(ns, j) && k-- == 0) return g_order[j];
+    return NULL;
 }
 
 static const struct mach_header *rt_dyld_get_image_header(uint32_t i) {
+    int ns = ns_of(__builtin_return_address(0));
     pthread_rwlock_rdlock(&g_reg_lock);
-    TlImage *im = guest_at_reg_locked(i);
+    TlImage *im = guest_at_reg_locked(i, ns);
     const struct mach_header *h = im ? (const struct mach_header *)im->base : NULL;
     pthread_rwlock_unlock(&g_reg_lock);
     if (h) return h;
@@ -4556,8 +4645,9 @@ static const struct mach_header *rt_dyld_get_image_header(uint32_t i) {
 }
 
 static const char *rt_dyld_get_image_name(uint32_t i) {
+    int ns = ns_of(__builtin_return_address(0));
     pthread_rwlock_rdlock(&g_reg_lock);
-    TlImage *im = guest_at_reg_locked(i);
+    TlImage *im = guest_at_reg_locked(i, ns);
     const char *p = im ? im->path : NULL;
     pthread_rwlock_unlock(&g_reg_lock);
     if (p) return p;
@@ -4565,8 +4655,9 @@ static const char *rt_dyld_get_image_name(uint32_t i) {
 }
 
 static intptr_t rt_dyld_get_image_vmaddr_slide(uint32_t i) {
+    int ns = ns_of(__builtin_return_address(0));
     pthread_rwlock_rdlock(&g_reg_lock);
-    TlImage *im = guest_at_reg_locked(i);
+    TlImage *im = guest_at_reg_locked(i, ns);
     int has = im != NULL;
     intptr_t slide = im ? (intptr_t)im->slide : 0;
     pthread_rwlock_unlock(&g_reg_lock);
@@ -4575,15 +4666,16 @@ static intptr_t rt_dyld_get_image_vmaddr_slide(uint32_t i) {
 }
 
 static void rt_dyld_register_func_for_add_image(void (*fn)(const struct mach_header *, intptr_t)) {
+    int ns = ns_of(__builtin_return_address(0));
     _dyld_register_func_for_add_image(fn);
-    const struct mach_header *bases[1024];
-    intptr_t slides[1024];
+    const struct mach_header *bases[TL_MAX_IMAGES];
+    intptr_t slides[TL_MAX_IMAGES];
     pthread_rwlock_rdlock(&g_reg_lock);
-    int n = g_norder;
-    if (n > 1024) n = 1024;
-    for (int i = 0; i < n; i++) {
-        bases[i] = (const struct mach_header *)g_order[i]->base;
-        slides[i] = (intptr_t)g_order[i]->slide;
+    int n = 0;
+    for (int i = 0; i < g_norder; i++) {
+        if (!g_host->processes_as_threads && g_order[i]->ns != ns) continue;
+        bases[n] = (const struct mach_header *)g_order[i]->base;
+        slides[n++] = (intptr_t)g_order[i]->slide;
     }
     pthread_rwlock_unlock(&g_reg_lock);
     for (int i = 0; i < n; i++) fn(bases[i], slides[i]);
@@ -4858,27 +4950,28 @@ static int wanted_process(char *const argv[]) {
 /* A started process's own command line and environment (its libraries read them through _NSGetArgv). */
 static int *rt__NSGetArgc(void) {
     int ns = ns_of(__builtin_return_address(0));
-    TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
-    return p ? &p->argc : g_main_argv ? &g_main_argc : _NSGetArgc();
+    TlProc *p = g_procs[ns];
+    return p ? &p->argc : g_ns_args[ns].argv ? &g_ns_args[ns].argc : _NSGetArgc();
 }
 static char ***rt__NSGetArgv(void) {
     int ns = ns_of(__builtin_return_address(0));
-    TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
-    return p ? &p->argv : g_main_argv ? &g_main_argv : _NSGetArgv();
+    TlProc *p = g_procs[ns];
+    return p ? &p->argv : g_ns_args[ns].argv ? &g_ns_args[ns].argv : _NSGetArgv();
 }
 char **tl_ns_envp(int ns) {
-    return (ns > 0 && ns < TL_MAX_NS && g_procs[ns]) ? g_procs[ns]->envp : NULL;
+    if (ns <= 0 || ns >= TL_MAX_NS) return NULL;
+    return g_procs[ns] ? g_procs[ns]->envp : g_ns_args[ns].envp;
 }
 
 static char ***rt__NSGetEnviron(void) {
     int ns = ns_of(__builtin_return_address(0));
-    TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
+    TlProc *p = g_procs[ns];
     if (p) return &p->envp;
     if (g_host && g_host->environ_ptr) {
         char ***ep = g_host->environ_ptr();
         if (ep) return ep;
     }
-    return g_main_envp ? &g_main_envp : _NSGetEnviron();
+    return g_ns_args[ns].envp ? &g_ns_args[ns].envp : _NSGetEnviron();
 }
 
 /* Seatbelt: a program sandboxing "itself" here would sandbox the whole app (and Henge); iOS apps are sandboxed
@@ -5295,8 +5388,7 @@ static int rt_system(const char *command) {
     errno = EPERM;
     return -1;
 }
-static int g_tl_logged_cpu = 0;
-static int g_tl_logged_mem = 0;
+static _Atomic int g_tl_logged_cpu, g_tl_logged_mem;
 
 static int tl_env_int_clamped(const char *key, int lo, int hi) {
     const char *v = getenv(key);
@@ -5330,11 +5422,11 @@ static int rt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
         if (cores > 0 && (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.physicalcpu") ||
                           !strcmp(name, "hw.physicalcpu_max") || !strcmp(name, "hw.logicalcpu") ||
                           !strcmp(name, "hw.logicalcpu_max") || !strcmp(name, "hw.activecpu"))) {
-            if (!g_tl_logged_cpu) { g_tl_logged_cpu = 1; tl_log("sysctlbyname %s -> %d cores", name, cores); }
+            if (!atomic_exchange(&g_tl_logged_cpu, 1)) { tl_log("sysctlbyname %s -> %d cores", name, cores); }
             return tl_write_sysctl_val(oldp, oldlenp, (uint64_t)cores, 0);
         }
         if (mem_bytes > 0 && !strcmp(name, "hw.memsize")) {
-            if (!g_tl_logged_mem) { g_tl_logged_mem = 1; tl_log("sysctlbyname %s -> %llu MB", name, (unsigned long long)(mem_bytes >> 20)); }
+            if (!atomic_exchange(&g_tl_logged_mem, 1)) { tl_log("sysctlbyname %s -> %llu MB", name, (unsigned long long)(mem_bytes >> 20)); }
             return tl_write_sysctl_val(oldp, oldlenp, mem_bytes, 1);
         }
     }
@@ -5352,11 +5444,11 @@ static int rt_sysctl(int *mib, u_int namelen, void *oldp, size_t *oldlenp, void 
                           || mib[1] == HW_AVAILCPU
 #endif
                           )) {
-            if (!g_tl_logged_cpu) { g_tl_logged_cpu = 1; tl_log("sysctl HW_NCPU -> %d cores", cores); }
+            if (!atomic_exchange(&g_tl_logged_cpu, 1)) { tl_log("sysctl HW_NCPU -> %d cores", cores); }
             return tl_write_sysctl_val(oldp, oldlenp, (uint64_t)cores, 0);
         }
         if (mem_bytes > 0 && mib[1] == HW_MEMSIZE) {
-            if (!g_tl_logged_mem) { g_tl_logged_mem = 1; tl_log("sysctl HW_MEMSIZE -> %llu MB", (unsigned long long)(mem_bytes >> 20)); }
+            if (!atomic_exchange(&g_tl_logged_mem, 1)) { tl_log("sysctl HW_MEMSIZE -> %llu MB", (unsigned long long)(mem_bytes >> 20)); }
             return tl_write_sysctl_val(oldp, oldlenp, mem_bytes, 1);
         }
     }
@@ -5367,7 +5459,7 @@ static long rt_sysconf(int name) {
     if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) {
         int cores = tl_env_int_clamped("TL_CPU_CORES", 1, 64);
         if (cores > 0) {
-            if (!g_tl_logged_cpu) { g_tl_logged_cpu = 1; tl_log("sysconf NPROCESSORS -> %d cores", cores); }
+            if (!atomic_exchange(&g_tl_logged_cpu, 1)) { tl_log("sysconf NPROCESSORS -> %d cores", cores); }
             return (long)cores;
         }
     }
@@ -6094,13 +6186,26 @@ static void *cf_override(const char *sym) {
 
 /* ---- case-insensitive file lookup (for macOS apps running on case-sensitive iOS APFS) ---- */
 
+static _Thread_local int g_cwd_fd = AT_FDCWD;
+
+void tl_set_thread_cwd(int dirfd) { g_cwd_fd = dirfd >= 0 ? dirfd : AT_FDCWD; }
+
+static const char *thread_path(const char *path, char *buf) {
+    if (!path || !*path || *path == '/' || g_cwd_fd == AT_FDCWD) return path;
+    char dir[PATH_MAX];
+    if (fcntl(g_cwd_fd, F_GETPATH, dir) != 0) return NULL; /* asked each time: the directory may have been renamed */
+    int n = snprintf(buf, PATH_MAX, "%s/%s", dir, path);
+    if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return NULL; }
+    return buf;
+}
+
 #define TL_CASE_CACHE_MAX 512
 static struct { char *key, *val; } g_case_cache[TL_CASE_CACHE_MAX];
 static int g_case_next;
 static pthread_mutex_t g_case_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static char *tl_case_fix_path(const char *path, int allow_missing_leaf) {
-    if (!path || !*path) return NULL;
+    if (!path || !*path || !g_host || !g_host->case_insensitive_fs) return NULL;
     char full[PATH_MAX];
     if (path[0] == '/') {
         size_t n = strlen(path);
@@ -6108,11 +6213,15 @@ static char *tl_case_fix_path(const char *path, int allow_missing_leaf) {
         memcpy(full, path, n + 1);
     } else {
         char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) return NULL;
-        int w = snprintf(full, sizeof full, "%s/%s", cwd, path);
-        if (w < 0 || (size_t)w >= sizeof full) return NULL;
+        if (g_cwd_fd != AT_FDCWD) {
+            if (!thread_path(path, full)) return NULL;
+        } else {
+            if (!getcwd(cwd, sizeof cwd)) return NULL;
+            int w = snprintf(full, sizeof full, "%s/%s", cwd, path);
+            if (w < 0 || (size_t)w >= sizeof full) return NULL;
+        }
     }
-    int cacheable = !allow_missing_leaf && !strcasestr(full, "/saves");
+    int cacheable = g_cwd_fd == AT_FDCWD && !allow_missing_leaf && !strcasestr(full, "/saves");
     if (cacheable) {
         pthread_mutex_lock(&g_case_lock);
         for (int i = 0; i < TL_CASE_CACHE_MAX; i++) {
@@ -6217,7 +6326,7 @@ static char *tl_case_fix_path(const char *path, int allow_missing_leaf) {
 
 static char *tl_case_fix_at(int dirfd, const char *path, int allow_missing_leaf) {
     if (!path || !*path) return NULL;
-    if (path[0] == '/' || dirfd == AT_FDCWD) return tl_case_fix_path(path, allow_missing_leaf);
+    if (path[0] == '/' || dirfd == AT_FDCWD || dirfd == g_cwd_fd) return tl_case_fix_path(path, allow_missing_leaf);
     char dirbuf[PATH_MAX];
     if (fcntl(dirfd, F_GETPATH, dirbuf) != 0) return NULL;
     char full[PATH_MAX];
@@ -6225,6 +6334,8 @@ static char *tl_case_fix_at(int dirfd, const char *path, int allow_missing_leaf)
     if (w < 0 || (size_t)w >= sizeof full) return NULL;
     return tl_case_fix_path(full, allow_missing_leaf);
 }
+
+static int rt_openat(int dirfd, const char *path, int oflag, ...);
 
 static int rt_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
@@ -6234,6 +6345,7 @@ static int rt_open(const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (g_cwd_fd != AT_FDCWD) return rt_openat(AT_FDCWD, path, oflag, (int)mode);
     int r = (oflag & O_CREAT) ? open(path, oflag, mode) : open(path, oflag);
     int e = errno;
     if (r < 0 && e == ENOENT) {
@@ -6256,6 +6368,7 @@ static int rt_openat(int dirfd, const char *path, int oflag, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
+    if (dirfd == AT_FDCWD) dirfd = g_cwd_fd;
     int r = (oflag & O_CREAT) ? openat(dirfd, path, oflag, mode) : openat(dirfd, path, oflag);
     int e = errno;
     if (r < 0 && e == ENOENT) {
@@ -6271,6 +6384,8 @@ static int rt_openat(int dirfd, const char *path, int oflag, ...) {
 }
 
 static FILE *rt_fopen(const char *path, const char *mode) {
+    char full[PATH_MAX];
+    if (!(path = thread_path(path, full))) return NULL;
     FILE *r = fopen(path, mode);
     int e = errno;
     if (!r && e == ENOENT) {
@@ -6286,7 +6401,10 @@ static FILE *rt_fopen(const char *path, const char *mode) {
     return r;
 }
 
+static int rt_fstatat(int dirfd, const char *path, struct stat *st, int flag);
+
 static int rt_stat(const char *path, struct stat *st) {
+    if (g_cwd_fd != AT_FDCWD) return rt_fstatat(AT_FDCWD, path, st, 0);
     int r = stat(path, st);
     int e = errno;
     if (r != 0 && e == ENOENT) {
@@ -6302,6 +6420,7 @@ static int rt_stat(const char *path, struct stat *st) {
 }
 
 static int rt_lstat(const char *path, struct stat *st) {
+    if (g_cwd_fd != AT_FDCWD) return rt_fstatat(AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
     int r = lstat(path, st);
     int e = errno;
     if (r != 0 && e == ENOENT) {
@@ -6317,6 +6436,7 @@ static int rt_lstat(const char *path, struct stat *st) {
 }
 
 static int rt_fstatat(int dirfd, const char *path, struct stat *st, int flag) {
+    if (dirfd == AT_FDCWD) dirfd = g_cwd_fd;
     int r = fstatat(dirfd, path, st, flag);
     int e = errno;
     if (r != 0 && e == ENOENT) {
@@ -6332,7 +6452,7 @@ static int rt_fstatat(int dirfd, const char *path, struct stat *st, int flag) {
 }
 
 static int rt_access(const char *path, int mode) {
-    int r = access(path, mode);
+    int r = faccessat(g_cwd_fd, path, mode, 0);
     int e = errno;
     if (r != 0 && e == ENOENT) {
         char *f = tl_case_fix_path(path, 0);
@@ -6347,6 +6467,8 @@ static int rt_access(const char *path, int mode) {
 }
 
 static DIR *rt_opendir(const char *path) {
+    char full[PATH_MAX];
+    if (!(path = thread_path(path, full))) return NULL;
     DIR *r = opendir(path);
     int e = errno;
     if (!r && e == ENOENT) {
@@ -6365,6 +6487,8 @@ static DIR *rt_opendir(const char *path) {
 }
 
 static char *rt_realpath(const char *path, char *out) {
+    char full[PATH_MAX];
+    if (!(path = thread_path(path, full))) return NULL;
     char *r = realpath(path, out);
     int e = errno;
     if (!r && e == ENOENT) {
@@ -6435,7 +6559,7 @@ void *tl_runtime_lookup(const char *sym) {
         for (size_t i = 0; i < sizeof sandbox / sizeof *sandbox; i++)
             if (!strcmp(sym, sandbox[i])) return (void *)rt_sandbox_ok;
     }
-    if (g_host && (g_host->processes_as_threads || g_host->environ_ptr)) {
+    if (g_host && (g_host->processes_as_threads || g_host->environ_ptr || tl_loading_ns())) {
         if (!strcmp(sym, "__NSGetArgc")) return (void *)rt__NSGetArgc;
         if (!strcmp(sym, "__NSGetArgv")) return (void *)rt__NSGetArgv;
         if (!strcmp(sym, "__NSGetEnviron")) return (void *)rt__NSGetEnviron;
@@ -6480,7 +6604,7 @@ void *tl_runtime_lookup(const char *sym) {
     if (g_host && g_host->no_processes)
         for (size_t i = 0; i < sizeof procs / sizeof *procs; i++)
             if (!strcmp(sym, procs[i].name)) return procs[i].fn;
-    if (g_host && g_host->case_insensitive_fs) {
+    if (g_host && (g_host->case_insensitive_fs || tl_loading_ns() || g_cwd_fd != AT_FDCWD)) {
         static const struct { const char *name; void *fn; } fs_table[] = {
             {"_open", (void *)rt_open},
             {"_open$NOCANCEL", (void *)rt_open},

@@ -24,15 +24,16 @@ final class CIWorker: ObservableObject {
         q.setSpecific(key: CIWorker.queueKey, value: 1)
         return q
     }()
-    private let execQueue = DispatchQueue(label: "com.henge.ci-exec", qos: .userInitiated)
+    private let execQueue = DispatchQueue(label: "com.henge.ci-exec", qos: .userInitiated, attributes: .concurrent)
     private let startTime = CFAbsoluteTimeGetCurrent()
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxRequestBytes = 8 * 1024 * 1024
     private static let maxCASBytes = 64 * 1024 * 1024
-    private static let maxCapturePoolSize = 2
-    // Inbound+queued is hard-capped at 16 MiB; outbound job execution backpressures once totalOutboundBytes + 10 MiB > 15 MiB
-    // (small control/error responses bounded by maxActiveConnections=64 stay inside the remaining ~1 MiB headroom).
+    private static let maxCapturePoolSize = 4
+    private static let maxParallelSlots = 4
+    // Inbound+queued is hard-capped at 16 MiB. No command starts once totalOutboundBytes + 10 MiB > 15 MiB, and each running
+    // one holds at most one 10 MiB response until it is sent or counted, so job responses stay under 5 + 4 * 10 MiB.
     private static let maxInboundAndQueuedBytes = 16 * 1024 * 1024
     private static let maxOutboundJobBytes = 15 * 1024 * 1024
     private static let maxSerializedResponseBytes = 10 * 1024 * 1024
@@ -142,8 +143,9 @@ final class CIWorker: ObservableObject {
         let specs: [RunSpec]
         let batchTimeout: TimeInterval?
         let failFast: Bool
+        let parallel: Int
 
-        init(state: ConnState, specs: [RunSpec], payloadBytes: Int, queueTimeout: Int, batchTimeout: TimeInterval?, failFast: Bool) {
+        init(state: ConnState, specs: [RunSpec], payloadBytes: Int, queueTimeout: Int, batchTimeout: TimeInterval?, failFast: Bool, parallel: Int) {
             self.state = state
             self.specs = specs
             self.payloadBytes = payloadBytes
@@ -151,6 +153,7 @@ final class CIWorker: ObservableObject {
             self.reqMutableEpoch = specs.compactMap(\.reqMutableEpoch).first
             self.batchTimeout = batchTimeout
             self.failFast = failFast
+            self.parallel = parallel
         }
     }
 
@@ -163,7 +166,8 @@ final class CIWorker: ObservableObject {
     private var queuedJobList: [ObjectIdentifier: QueuedJob] = [:]
     private var pendingQueue: [QueuedJob] = []
     private var activeJobWorkspaces: Set<String> = []
-    private var execDraining = false
+    private var activeCommandCwds: Set<String> = []
+    private var execDrainers = 0
     private var activeSendFinishers: [ObjectIdentifier: () -> Void] = [:]
     private let capturePoolLock = NSLock()
     private var capturePool: [CaptureBufferPair] = []
@@ -1258,6 +1262,8 @@ final class CIWorker: ObservableObject {
                 "jobs_run": Int(henge_tl_ci_jobs_run()),
                 "guest_keys_reclaimed": Int(henge_tl_ci_keys_reclaimed()),
                 "in_flight": (activeJobs > 0 || henge_tl_ci_in_flight() != 0),
+                "active_jobs": activeJobs,
+                "max_parallel": Self.maxParallelSlots,
                 "queued_jobs": queuedJobs,
                 "queued_payload_bytes": queuedPayloadBytes,
                 "outbound_response_bytes": totalOutboundBytes,
@@ -1326,6 +1332,7 @@ final class CIWorker: ObservableObject {
             var commands = [json]
             var batchTimeout: TimeInterval?
             var failFast = false
+            var parallelism = 1
             if route == "/batch" {
                 let fast = json["fail_fast"] ?? false
                 let budget = json["batch_timeout_sec"] ?? 120
@@ -1333,12 +1340,13 @@ final class CIWorker: ObservableObject {
                 guard let items = json["commands"] as? [[String: Any]], (1...64).contains(items.count),
                       let flag = fast as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
                       let seconds = budget as? NSNumber, CFGetTypeID(seconds) != CFBooleanGetTypeID(),
-                      let jobs = parallel as? NSNumber, CFGetTypeID(jobs) != CFBooleanGetTypeID(), parallel is Int else {
+                      let jobs = parallel as? NSNumber, CFGetTypeID(jobs) != CFBooleanGetTypeID(), let requested = parallel as? Int else {
                     sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Invalid batch"], on: conn, connID: connID)
                     return
                 }
                 commands = items
                 failFast = flag.boolValue
+                parallelism = min(max(requested, 1), Self.maxParallelSlots)
                 batchTimeout = min(600, max(1, seconds.doubleValue))
             }
             var specs: [RunSpec] = []
@@ -1356,7 +1364,7 @@ final class CIWorker: ObservableObject {
             }
 
             let job = QueuedJob(state: state, specs: specs, payloadBytes: jobPayloadBytes,
-                                queueTimeout: reqQueueTimeout, batchTimeout: batchTimeout, failFast: failFast)
+                                queueTimeout: reqQueueTimeout, batchTimeout: batchTimeout, failFast: failFast, parallel: parallelism)
             activeJobWorkspaces.formUnion(seen)
             queuedJobs += 1
             queuedPayloadBytes += jobPayloadBytes
@@ -1373,8 +1381,8 @@ final class CIWorker: ObservableObject {
             expiryTimer.resume()
             ensureReceiveLocked(state)
 
-            if !execDraining {
-                execDraining = true
+            if execDrainers < Self.maxParallelSlots {
+                execDrainers += 1
                 execQueue.async { [weak self] in
                     self?.drainExecQueue()
                 }
@@ -1656,7 +1664,34 @@ final class CIWorker: ObservableObject {
         }
     }
 
-    /// Single FIFO drainer on `execQueue` pulling from `pendingQueue` so cancelled/expired jobs release
+    /// Every running command holds one slot and its cwd, so commands sharing a cwd never overlap.
+    private func canClaimLocked(_ spec: RunSpec) -> Bool {
+        activeCommandCwds.count < Self.maxParallelSlots && !activeCommandCwds.contains(spec.cwdPath) &&
+            totalOutboundBytes + Self.maxSerializedResponseBytes <= Self.maxOutboundJobBytes
+    }
+
+    private func claimLocked(_ spec: RunSpec) -> Bool {
+        canClaimLocked(spec) && activeCommandCwds.insert(spec.cwdPath).inserted
+    }
+
+    private func releaseClaimLocked(_ spec: RunSpec) {
+        activeCommandCwds.remove(spec.cwdPath)
+        signalOutboundWaiters()
+    }
+
+    private func outboundGeneration() -> UInt64 {
+        outboundCond.lock()
+        defer { outboundCond.unlock() }
+        return outboundSignalGen
+    }
+
+    private func waitForOutboundSignal(after generation: UInt64, seconds: TimeInterval) {
+        outboundCond.lock()
+        if outboundSignalGen == generation { _ = outboundCond.wait(until: Date(timeIntervalSinceNow: seconds)) }
+        outboundCond.unlock()
+    }
+
+    /// Up to `maxParallelSlots` drainers on `execQueue` pull from `pendingQueue` so cancelled/expired jobs release
     /// closures, connections, and path strings immediately without piling up behind a long-running command.
     private func drainExecQueue() {
         while true {
@@ -1666,18 +1701,18 @@ final class CIWorker: ObservableObject {
             var waitSeconds: TimeInterval = 0
             var shouldExit = false
 
-            self.outboundCond.lock()
-            let beforeGen = self.outboundSignalGen
-            self.outboundCond.unlock()
+            let beforeGen = self.outboundGeneration()
 
             self.queue.sync {
-                guard let job = self.pendingQueue.first else {
-                    self.execDraining = false
+                guard !self.pendingQueue.isEmpty else {
+                    self.execDrainers -= 1
                     shouldExit = true
                     return
                 }
+                let position = self.pendingQueue.firstIndex { self.canClaimLocked($0.specs[0]) } ?? 0
+                let job = self.pendingQueue[position]
                 guard job.phase == .queued else {
-                    self.pendingQueue.removeFirst()
+                    self.pendingQueue.remove(at: position)
                     return
                 }
                 let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -1689,13 +1724,13 @@ final class CIWorker: ObservableObject {
                    (job.reqMutableEpoch == nil || job.reqMutableEpoch == self.mutableEpoch) &&
                    self.runGeneration == job.generation && self.shouldRun &&
                    henge_tl_ci_wedged() == 0 &&
-                   self.totalOutboundBytes + Self.maxSerializedResponseBytes > Self.maxOutboundJobBytes {
+                   !self.canClaimLocked(job.specs[0]) {
                     let remNs = timeoutNs > waitedNs ? (timeoutNs - waitedNs) : 1_000_000
                     waitSeconds = min(0.5, max(0.01, Double(remNs) / 1_000_000_000.0))
                     return
                 }
 
-                self.pendingQueue.removeFirst()
+                self.pendingQueue.remove(at: position)
                 job.expiryTimer?.cancel()
                 job.expiryTimer = nil
                 self.queuedJobList.removeValue(forKey: job.connID)
@@ -1755,6 +1790,7 @@ final class CIWorker: ObservableObject {
                     nextJob = job
                 } else {
                     job.phase = .running
+                    _ = self.claimLocked(job.specs[0])
                     self.activeJobs += 1
                     job.state.streaming = job.batchTimeout != nil
                     nextJob = job
@@ -1763,11 +1799,7 @@ final class CIWorker: ObservableObject {
 
             if shouldExit { return }
             if waitSeconds > 0 {
-                self.outboundCond.lock()
-                if self.outboundSignalGen == beforeGen {
-                    _ = self.outboundCond.wait(until: Date(timeIntervalSinceNow: waitSeconds))
-                }
-                self.outboundCond.unlock()
+                self.waitForOutboundSignal(after: beforeGen, seconds: waitSeconds)
                 continue
             }
             if let rejectBody, let job = nextJob {
@@ -1804,6 +1836,7 @@ final class CIWorker: ObservableObject {
     private func executeRunningJob(_ job: QueuedJob) {
         let state = job.state
         var terminal: Data?
+        var firstClaimHeld = true
         defer {
             if henge_tl_ci_wedged() == 0 {
                 for spec in job.specs where spec.canCleanupCwd {
@@ -1812,6 +1845,7 @@ final class CIWorker: ObservableObject {
             }
             self.queue.sync {
                 job.phase = .finished
+                if firstClaimHeld { self.releaseClaimLocked(job.specs[0]) }
                 self.activeJobs = max(0, self.activeJobs - 1)
                 self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                 for spec in job.specs {
@@ -1823,9 +1857,21 @@ final class CIWorker: ObservableObject {
                 }
             }
         }
+        let start = DispatchTime.now().uptimeNanoseconds
+        func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
         guard let budget = job.batchTimeout else {
             let spec = job.specs[0]
-            let result = executeRunSpec(spec, timeout: spec.reqTimeout, index: nil)
+            let result = executeRunSpec(spec, index: nil) { Int32(max(0, Double(spec.reqTimeout) - elapsed()).rounded(.up)) }
+            guard result.status != 0 else {
+                sendJSON(504, [
+                    "ok": false,
+                    "pre_dispatch": true,
+                    "queue_timed_out": true,
+                    "wedged": false,
+                    "error": "Command timed out after \(spec.reqTimeout)s waiting to start"
+                ], on: job.conn, connID: job.connID)
+                return
+            }
             sendRawJSON(result.status, body: result.body, on: job.conn, connID: job.connID, keepAlive: result.wedged ? false : nil)
             return
         }
@@ -1833,24 +1879,71 @@ final class CIWorker: ObservableObject {
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n" +
             "X-CI-Cache-Epoch: \(cacheEpoch)\r\nConnection: \(state.currentKeepAlive ? "keep-alive" : "close")\r\n\r\n"
         }
-        let start = DispatchTime.now().uptimeNanoseconds
-        func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
         guard sendPart(Data(header.utf8), on: state) else { return }
+        // Shared by the lanes; touched only on `queue`.
+        var waiting = Array(job.specs.indices)
         var completed = 0, failed = 0
-        var timedOut = false
-        for (index, spec) in job.specs.enumerated() {
-            guard queue.sync(execute: { !state.cancelFlag.cancelled && !state.eof }) else { return }
+        var timedOut = false, stopped = false, disconnected = false
+        let sendLock = NSLock()
+
+        func secondsLeft() -> Int32 {
+            guard !stopped else { return 0 }
             let remaining = budget - elapsed()
-            guard remaining > 0 else { timedOut = true; break }
-            if index > 0 && availabilityError() != nil { break }
-            let timeout = min(spec.reqTimeout, Int32(remaining.rounded(.up)))
-            let result = autoreleasepool { executeRunSpec(spec, timeout: timeout, index: index) }
-            completed += 1
-            if !result.passed { failed += 1 }
-            timedOut = elapsed() >= budget
-            guard sendPart(chunk(result.body), on: state) else { return }
-            if timedOut || result.wedged || result.status == 503 || (job.failFast && !result.passed) { break }
+            disconnected = state.cancelFlag.cancelled || state.eof
+            timedOut = remaining <= 0
+            stopped = disconnected || timedOut
+            return stopped ? 0 : Int32(remaining.rounded(.up))
         }
+
+        func nextCommand() -> Int? {
+            guard !waiting.isEmpty, secondsLeft() > 0 else { return nil }
+            stopped = !firstClaimHeld && availabilityError() != nil
+            guard !stopped else { return nil }
+            let candidates = waiting.prefix(job.parallel == 1 ? 1 : waiting.count)
+            guard let position = candidates.firstIndex(where: { (firstClaimHeld && $0 == 0) || claimLocked(job.specs[$0]) }) else { return nil }
+            let index = waiting.remove(at: position)
+            if index == 0 { firstClaimHeld = false }
+            return index
+        }
+
+        func runLane() {
+            while true {
+                let generation = outboundGeneration()
+                let (next, finished) = queue.sync { (nextCommand(), stopped || waiting.isEmpty) }
+                guard let index = next else {
+                    if finished { return }
+                    waitForOutboundSignal(after: generation, seconds: 0.5)
+                    continue
+                }
+                let spec = job.specs[index]
+                let result = autoreleasepool {
+                    executeRunSpec(spec, index: index) { self.queue.sync { min(spec.reqTimeout, secondsLeft()) } }
+                }
+                guard result.status != 0 else {
+                    queue.sync { releaseClaimLocked(spec) }
+                    continue
+                }
+                queue.sync {
+                    completed += 1
+                    if !result.passed { failed += 1 }
+                    timedOut = timedOut || elapsed() >= budget
+                    stopped = stopped || timedOut || result.wedged || result.status == 503 || (job.failFast && !result.passed)
+                }
+                sendLock.lock()
+                let delivered = sendPart(chunk(result.body), on: state)
+                sendLock.unlock()
+                queue.sync {
+                    if !delivered { disconnected = true; stopped = true }
+                    releaseClaimLocked(spec)
+                }
+            }
+        }
+
+        let lanes = DispatchGroup()
+        for _ in 1..<max(1, min(job.parallel, job.specs.count)) { execQueue.async(group: lanes) { runLane() } }
+        runLane()
+        lanes.wait()
+        guard !disconnected else { return }
         let used = Int(henge_tl_ci_jit_used())
         let skipped = job.specs.count - completed
         let summary: [String: Any] = [
@@ -1868,7 +1961,8 @@ final class CIWorker: ObservableObject {
 
     private typealias RunResult = (status: Int, body: Data, passed: Bool, wedged: Bool)
 
-    private func executeRunSpec(_ job: RunSpec, timeout: Int32, index: Int?) -> RunResult {
+    /// `startTimeout` gives the seconds the command may run, or 0 to not start it: the result's status is then 0.
+    private func executeRunSpec(_ job: RunSpec, index: Int?, startTimeout: @escaping () -> Int32) -> RunResult {
         func failure(_ status: Int, _ fields: [String: Any]) -> RunResult {
             var obj = fields
             if let index {
@@ -1931,22 +2025,26 @@ final class CIWorker: ObservableObject {
         capture.stdout_cap = captureBufs.capacity
         capture.stderr_buf = captureBufs.stderr.assumingMemoryBound(to: UInt8.self)
         capture.stderr_cap = captureBufs.capacity
+        var startTimeout = startTimeout
         let rc: Int32 = cArgv.withUnsafeBufferPointer { ab in
             cEnvp.withUnsafeBufferPointer { eb in
                 let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
                 let evPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(eb.baseAddress))
-                return henge_tl_run_ci(
-                    job.binPath,
-                    Int32(argvStrings.count), avPtr,
-                    Int32(envStrings.count), evPtr,
-                    job.cwdPath,
-                    finalInPath.isEmpty ? nil : finalInPath,
-                    timeout,
-                    &capture,
-                    &errBuf, errBuf.count
-                )
+                return withUnsafeMutablePointer(to: &startTimeout) { ctx in
+                    henge_tl_run_ci(
+                        job.binPath,
+                        Int32(argvStrings.count), avPtr,
+                        Int32(envStrings.count), evPtr,
+                        job.cwdPath,
+                        finalInPath.isEmpty ? nil : finalInPath,
+                        { $0!.assumingMemoryBound(to: (() -> Int32).self).pointee() }, ctx,
+                        &capture,
+                        &errBuf, errBuf.count
+                    )
+                }
             }
         }
+        if rc == -4 { return (0, Data(), false, false) }
         if rc == -2 { timedOut = true }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let outLen = min(Int(capture.stdout_captured), captureBufs.capacity)
