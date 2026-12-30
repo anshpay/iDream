@@ -61,6 +61,29 @@ struct SettingsView: View {
         }
     }
 
+    @available(iOS 26.0, *)
+    @ViewBuilder private var backgroundControls: some View {
+        switch ciWorker.backgroundStatus {
+        case .unavailable:
+            Text(L10n.text("To switch apps during CI, wait for one running job with no queued jobs."))
+        case .available(let id, let done, let total):
+            Button(L10n.text("Continue Current CI Job in Background")) {
+                ciWorker.continueInBackground(id)
+            }
+            Text(L10n.format("%d of %d commands finished. Keep iDream open until approved. New jobs are refused until this job ends and you return.", done, total))
+        case .requesting(let id):
+            Text(L10n.text("Requesting background time. Keep iDream open."))
+            Button(L10n.text("Cancel CI Job"), role: .destructive) { ciWorker.cancelBackground(id) }
+        case .active(let id, let done, let total):
+            Text(L10n.format("You can switch apps. %d of %d commands finished. The system may stop this job.", done, total))
+            Button(L10n.text("Cancel CI Job"), role: .destructive) { ciWorker.cancelBackground(id) }
+        case .ended(let message):
+            Text(L10n.text(message))
+        }
+        Text(L10n.text("Applies only to the current CI job. No VM or automatic wake. Progress updates between commands. Started commands may finish after cancellation."))
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+
     var body: some View {
         let _ = interfaceLocale
         NavigationStack {
@@ -270,6 +293,11 @@ struct SettingsView: View {
                         }
                     ))
                     LabeledContent(L10n.text("Status"), value: ciWorker.isListening ? L10n.text(ciWorker.networkMode ? "Listening on private network" : "Listening on 127.0.0.1:2727") : L10n.text("Stopped"))
+                    if #available(iOS 26.0, *) {
+                        backgroundControls
+                    } else {
+                        Text(L10n.text("Background CI requires iOS or iPadOS 26."))
+                    }
                     Text(L10n.text(ciWorker.networkMode
                         ? "For trusted workloads only. Native binaries run in-process. Requires a private interface, a permitted peer and a token. Relaunch after stopping."
                         : "For trusted USB-paired CI workloads only (native binaries run in-process inside iDream's iOS sandbox). Authenticates via Library/Application Support/CIWorker/.token and keeps the screen awake while enabled."))

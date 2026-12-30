@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Combine
 import CommonCrypto
 import Foundation
@@ -15,6 +16,126 @@ final class CIWorker: ObservableObject {
     static let enabledKey = "ciWorkerEnabled"
 
     @Published private(set) var isListening = false
+
+    enum BackgroundStatus {
+        case unavailable
+        case available(UUID, Int, Int)
+        case requesting(UUID)
+        case active(UUID, Int, Int)
+        case ended(String)
+    }
+
+    @Published private(set) var backgroundStatus = BackgroundStatus.unavailable
+
+    // All admission, grant and transport changes are serialized on the worker queue.
+    private var running: [UUID: QueuedJob] = [:]
+    private var backgroundJob: QueuedJob?
+    private var backgroundTask: AnyObject?
+    private var awaitingForeground = false
+    private var foregroundObserver: AnyCancellable?
+
+    private var reserved: Bool { backgroundJob != nil || awaitingForeground }
+
+    private var candidate: QueuedJob? {
+        guard !reserved, shouldRun, queuedJobs == 0,
+              running.count == 1, let job = running.values.first, job.phase == .running, job.requestIdentifier == nil,
+              !job.cancelFlag.cancelled, !job.state.eof, job.completed < job.specs.count,
+              !activeConnections.values.contains(where: { $0.activePut != nil }) else { return nil }
+        return job
+    }
+
+    private func publishBackground(_ status: BackgroundStatus) {
+        DispatchQueue.main.async { self.backgroundStatus = status }
+    }
+
+    private func refreshCandidate() {
+        guard !reserved else { return }
+        if let job = candidate {
+            publishBackground(.available(job.id, job.completed, job.specs.count))
+        } else {
+            publishBackground(.unavailable)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    @MainActor func continueInBackground(_ id: UUID) {
+        guard UIApplication.shared.applicationState == .active,
+              let bundle = Bundle.main.bundleIdentifier else { return }
+        let identifier = bundle + ".ci." + id.uuidString
+        queue.sync { requestBackgroundLocked(id, identifier: identifier) }
+    }
+
+    @available(iOS 26.0, *)
+    private func requestBackgroundLocked(_ id: UUID, identifier: String) {
+        guard let job = candidate, job.id == id else { refreshCandidate(); return }
+        let scheduler = BGTaskScheduler.shared
+        job.requestIdentifier = identifier
+        guard scheduler.register(forTaskWithIdentifier: identifier, using: queue, launchHandler: { [weak self] task in
+            guard let self, let task = task as? BGContinuedProcessingTask,
+                  let current = self.backgroundJob, current.id == id,
+                  self.backgroundTask == nil, current.phase == .running else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            task.expirationHandler = { [weak self] in self?.cancelBackground(id) }
+            self.backgroundTask = task
+            task.progress.totalUnitCount = Int64(current.specs.count + 1)
+            self.updateBackground(current)
+        }) else {
+            publishBackground(.ended("Background processing unavailable. Keep iDream open."))
+            return
+        }
+        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: "iDream CI",
+                                                       subtitle: "Running the current job")
+        request.strategy = .fail
+        backgroundJob = job
+        do {
+            try scheduler.submit(request)
+            publishBackground(.requesting(id))
+            queue.asyncAfter(deadline: .now() + 10) {
+                guard self.backgroundJob?.id == id, self.backgroundTask == nil else { return }
+                self.endBackground(false, "No background grant. Keep iDream open.")
+            }
+        } catch {
+            endBackground(false, "Background request declined. Keep iDream open.")
+        }
+    }
+
+    private func updateBackground(_ job: QueuedJob) {
+        guard job === backgroundJob else { refreshCandidate(); return }
+        if #available(iOS 26.0, *), let task = backgroundTask as? BGContinuedProcessingTask {
+            task.progress.completedUnitCount = Int64(job.completed)
+            publishBackground(.active(job.id, job.completed, job.specs.count))
+        }
+    }
+
+    func cancelBackground(_ id: UUID) {
+        queue.async {
+            guard let job = self.backgroundJob, job.id == id else { return }
+            self.closeConnectionLocked(job.state, reason: "Background job cancelled or expired. Started commands may still finish.")
+        }
+    }
+
+    private func endBackground(_ success: Bool, _ message: String) {
+        guard let job = backgroundJob else { return }
+        backgroundJob = nil
+        awaitingForeground = true
+        if #available(iOS 26.0, *), let task = backgroundTask as? BGContinuedProcessingTask {
+            if success { task.progress.completedUnitCount = task.progress.totalUnitCount }
+            task.setTaskCompleted(success: success)
+        } else if let identifier = job.requestIdentifier {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+        }
+        backgroundTask = nil
+        publishBackground(.ended(message))
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState == .active { self.resumeAdmission() }
+        }
+    }
+
+    private func resumeAdmission() {
+        queue.async { self.awaitingForeground = false }
+    }
 
     private static let queueKey = DispatchSpecificKey<UInt8>()
     private let queue: DispatchQueue = {
@@ -129,6 +250,10 @@ final class CIWorker: ObservableObject {
     }
 
     private final class QueuedJob {
+        let id = UUID()
+        var requestIdentifier: String?
+        var completed = 0
+        var passed = false
         var phase: JobPhase = .queued
         var expiryTimer: DispatchSourceTimer?
         let state: ConnState
@@ -212,7 +337,7 @@ final class CIWorker: ObservableObject {
     private var queuedPayloadBytes: Int = 0
     private var totalOutboundBytes: Int = 0
     private var queuedJobs: Int = 0
-    private var activeJobs: Int = 0
+    private var activeJobs: Int { running.count }
     private var mutableEpoch: UInt64 = 1
     private let bootID: String = UUID().uuidString
     private let bootDate: Date = Date()
@@ -225,6 +350,8 @@ final class CIWorker: ObservableObject {
         let once = ProcessInfo.processInfo.arguments.contains("--ci-mode=swift")
         self.ciOnceMode = once
         _ = henge_tl_ci_init_mode(once ? 1 : 0)
+        foregroundObserver = NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.resumeAdmission() }
     }
 
     private var docsURL: URL {
@@ -697,6 +824,7 @@ final class CIWorker: ObservableObject {
         self.queuedJobList.removeValue(forKey: job.connID)
         self.pendingQueue.removeAll { $0 === job }
         self.queuedJobs = max(0, self.queuedJobs - 1)
+        refreshCandidate()
         self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
         self.signalOutboundWaiters()
         job.specs.forEach(self.releaseOwnedWorkspaceLocked)
@@ -717,12 +845,15 @@ final class CIWorker: ObservableObject {
         }
     }
 
-    private func closeConnectionLocked(_ state: ConnState) {
+    private func closeConnectionLocked(_ state: ConnState, reason: String = "CI connection closed.") {
         guard state.phase != .closed else { return }
         state.phase = .closed
         state.cancelFlag.cancelled = true
+        if backgroundJob?.state === state { endBackground(false, reason) }
+        let refresh = state.activePut != nil || running.values.contains(where: { $0.state === state })
         state.readTimeout?.cancel(); state.readTimeout = nil
         state.activePut?.abortAndCleanup(); state.activePut = nil
+        if refresh { refreshCandidate() }
         if state.bufferedAccounted > 0 {
             self.totalBufferedBytes = max(0, self.totalBufferedBytes - state.bufferedAccounted)
             state.bufferedAccounted = 0
@@ -818,7 +949,7 @@ final class CIWorker: ObservableObject {
                 if state.phase == .reading {
                     if error == nil && !state.buffer.isEmpty { self.processReadBufferLocked(state) }
                     if state.phase == .reading { self.closeConnectionLocked(state) }
-                } else if state.streaming || self.queuedJobList[state.connID] != nil {
+                } else if state.streaming || self.queuedJobList[state.connID] != nil || self.backgroundJob?.state === state {
                     self.closeConnectionLocked(state)
                 }
                 return
@@ -883,6 +1014,9 @@ final class CIWorker: ObservableObject {
         if ciOnceMode {
             failReadingLocked(state, 403, "CAS writes are disabled in single-use swift mode"); return
         }
+        guard !reserved else {
+            failReadingLocked(state, 409, "CI worker reserved for the current job"); return
+        }
         let digest = String(head.route.dropFirst("/cas/".count))
         guard Self.isValidSHA256(digest) else {
             failReadingLocked(state, 400, "Invalid CAS sha256 digest"); return
@@ -905,6 +1039,7 @@ final class CIWorker: ObservableObject {
             state.sentContinue = true
             state.conn.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
         }
+        defer { refreshCandidate() }
         state.activePut = ActivePut(digest: digest, tempName: tempName, expectedLength: head.contentLength, keepAlive: head.keepAlive, dirFD: casFD, fd: fd)
         armReadTimeoutLocked(state)
         feedActivePutLocked(state)
@@ -934,6 +1069,7 @@ final class CIWorker: ObservableObject {
         }
         if put.written < put.expectedLength { ensureReceiveLocked(state); return }
         state.activePut = nil
+        refreshCandidate()
         state.readTimeout?.cancel(); state.readTimeout = nil
         state.phase = .busy
         var digestBytes = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
@@ -1192,6 +1328,10 @@ final class CIWorker: ObservableObject {
             defer { partSent?.signal() }
             guard let self else { conn.cancel(); return }
             self.activeSendFinishers.removeValue(forKey: connID)
+            if partSent == nil, let job = self.backgroundJob, job.state === state {
+                let success = canKeepOpen && job.passed && !job.cancelFlag.cancelled
+                self.endBackground(success, success ? "CI job completed." : "CI job or response failed.")
+            }
             self.totalOutboundBytes = max(0, self.totalOutboundBytes - respBytes)
             self.signalOutboundWaiters()
             if canKeepOpen, keepAlive, let state,
@@ -1471,6 +1611,10 @@ final class CIWorker: ObservableObject {
                 sendJSON(401, ["ok": false, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
                 return
             }
+            guard !reserved else {
+                sendJSON(409, ["ok": false, "pre_dispatch": true, "error": "CI worker reserved for the current job"], on: conn, connID: connID)
+                return
+            }
             if ciOnceMode {
                 sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Fence is disabled in single-use swift mode"], on: conn, connID: connID)
                 return
@@ -1503,6 +1647,10 @@ final class CIWorker: ObservableObject {
         if req.method == "POST" && (route == "/run" || route == "/batch") {
             guard isAuthorized(req.headers) else {
                 sendJSON(401, ["ok": false, "pre_dispatch": true, "error": "Unauthorized: missing or invalid Bearer token"], on: conn, connID: connID)
+                return
+            }
+            guard !reserved else {
+                sendJSON(409, ["ok": false, "pre_dispatch": true, "error": "CI worker reserved for the current job"], on: conn, connID: connID)
                 return
             }
             if ciOnceMode && route == "/batch" {
@@ -1580,6 +1728,7 @@ final class CIWorker: ObservableObject {
                                 queueTimeout: reqQueueTimeout, batchTimeout: batchTimeout, failFast: failFast, parallel: parallelism)
             activeJobWorkspaces.formUnion(seen)
             queuedJobs += 1
+            refreshCandidate()
             queuedPayloadBytes += jobPayloadBytes
             queuedJobList[connID] = job
             pendingQueue.append(job)
@@ -1967,6 +2116,7 @@ final class CIWorker: ObservableObject {
                 }
 
                 self.pendingQueue.remove(at: position)
+                defer { self.refreshCandidate() }
                 job.expiryTimer?.cancel()
                 job.expiryTimer = nil
                 self.queuedJobList.removeValue(forKey: job.connID)
@@ -2026,8 +2176,8 @@ final class CIWorker: ObservableObject {
                     nextJob = job
                 } else {
                     job.phase = .running
+                    self.running[job.id] = job
                     _ = self.claimLocked(job.specs[0])
-                    self.activeJobs += 1
                     job.state.streaming = job.batchTimeout != nil
                     nextJob = job
                 }
@@ -2081,8 +2231,9 @@ final class CIWorker: ObservableObject {
             }
             self.queue.sync {
                 job.phase = .finished
+                self.running.removeValue(forKey: job.id)
+                self.refreshCandidate()
                 if firstClaimHeld { self.releaseClaimLocked(job.specs[0]) }
-                self.activeJobs = max(0, self.activeJobs - 1)
                 self.queuedPayloadBytes = max(0, self.queuedPayloadBytes - job.payloadBytes)
                 for spec in job.specs {
                     if let dir = spec.ownedJobDir { self.activeJobWorkspaces.remove(dir) }
@@ -2097,7 +2248,16 @@ final class CIWorker: ObservableObject {
         func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9 }
         guard let budget = job.batchTimeout else {
             let spec = job.specs[0]
-            let result = executeRunSpec(spec, index: nil) { Int32(max(0, Double(spec.reqTimeout) - elapsed()).rounded(.up)) }
+            let result = executeRunSpec(spec, index: nil) {
+                self.queue.sync {
+                    state.cancelFlag.cancelled ? 0 : Int32(max(0, Double(spec.reqTimeout) - elapsed()).rounded(.up))
+                }
+            }
+            queue.sync {
+                job.passed = result.passed && !result.wedged
+                if result.status != 0 { job.completed = 1 }
+                updateBackground(job)
+            }
             guard result.status != 0 else {
                 sendJSON(504, [
                     "ok": false,
@@ -2161,6 +2321,8 @@ final class CIWorker: ObservableObject {
                 }
                 queue.sync {
                     completed += 1
+                    job.completed = completed
+                    updateBackground(job)
                     if !result.passed { failed += 1 }
                     timedOut = timedOut || elapsed() >= budget
                     stopped = stopped || timedOut || result.wedged || result.status == 503 || (job.failFast && !result.passed)
@@ -2182,8 +2344,9 @@ final class CIWorker: ObservableObject {
         guard !disconnected else { return }
         let used = Int(henge_tl_ci_jit_used())
         let skipped = job.specs.count - completed
+        let passed = !timedOut && failed == 0 && skipped == 0
         let summary: [String: Any] = [
-            "summary": true, "ok": !timedOut && failed == 0 && skipped == 0,
+            "summary": true, "ok": passed,
             "total": job.specs.count, "completed": completed, "failed": failed, "skipped": skipped,
             "timed_out": timedOut, "duration_ms": elapsed() * 1000,
             "jit_used_bytes": used, "jit_remaining_bytes": max(0, Int(henge_tl_ci_jit_total()) - used)
@@ -2192,6 +2355,7 @@ final class CIWorker: ObservableObject {
             queue.sync { self.closeConnectionLocked(state) }
             return
         }
+        queue.sync { job.passed = passed && henge_tl_ci_wedged() == 0 }
         terminal = chunk(data) + Data("0\r\n\r\n".utf8)
     }
 
