@@ -34,7 +34,10 @@ final class CIWorker: ObservableObject {
     private var awaitingForeground = false
     private var foregroundObserver: AnyCancellable?
 
-    private var reserved: Bool { backgroundJob != nil || awaitingForeground }
+    private var reserved: Bool {
+        // Cancellation can finish the system task before native commands return.
+        backgroundJob != nil || awaitingForeground || running.values.contains { $0.requestIdentifier != nil }
+    }
 
     private var candidate: QueuedJob? {
         guard !reserved, shouldRun, queuedJobs == 0,
@@ -69,7 +72,7 @@ final class CIWorker: ObservableObject {
     private func requestBackgroundLocked(_ id: UUID, identifier: String) {
         guard let job = candidate, job.id == id else { refreshCandidate(); return }
         let scheduler = BGTaskScheduler.shared
-        job.requestIdentifier = identifier
+        backgroundJob = job
         guard scheduler.register(forTaskWithIdentifier: identifier, using: queue, launchHandler: { [weak self] task in
             guard let self, let task = task as? BGContinuedProcessingTask,
                   let current = self.backgroundJob, current.id == id,
@@ -82,13 +85,13 @@ final class CIWorker: ObservableObject {
             task.progress.totalUnitCount = Int64(current.specs.count + 1)
             self.updateBackground(current)
         }) else {
-            publishBackground(.ended("Background processing unavailable. Keep iDream open."))
+            endBackground(false, "Background processing unavailable. Keep iDream open.")
             return
         }
         let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: "iDream CI",
                                                        subtitle: "Running the current job")
         request.strategy = .fail
-        backgroundJob = job
+        job.requestIdentifier = identifier
         do {
             try scheduler.submit(request)
             publishBackground(.requesting(id))
@@ -877,7 +880,11 @@ final class CIWorker: ObservableObject {
     }
 
     private func failReadingLocked(_ state: ConnState, _ status: Int, _ msg: String, retryable: Bool = false, suppressBody: Bool = false) {
-        state.activePut?.abortAndCleanup(); state.activePut = nil
+        if let put = state.activePut {
+            put.abortAndCleanup()
+            state.activePut = nil
+            refreshCandidate()
+        }
         state.readTimeout?.cancel(); state.readTimeout = nil
         state.phase = .busy
         if networkMode && !state.networkAuthorized {
