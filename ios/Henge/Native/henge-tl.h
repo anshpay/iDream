@@ -53,6 +53,7 @@ typedef struct HengeCiCapture {
     char     missing_called[256];
 } HengeCiCapture;
 
+/* ci_once: 0 pool, 1 single-use compiler, 2 single-use compiler with macro plugins; anything else is refused. */
 int henge_tl_ci_init_mode(int ci_once);
 int henge_tl_run_ci_mode(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
                          const char *cwd, const char *in_path, int (*start_timeout)(void *ctx), void *ctx,

@@ -81,7 +81,8 @@ typedef struct TlHost {
     const char *ephemeral_prefix;
     int jit_mode, loaded_images, tlv_images, rx_cache_entries;
     size_t (*estimate_jit_need)(const char *path);
-    /* Single-use isolated mode: pinned image closure, strict binding, irreversible runtime pinning. */
+    /* Single-use isolated mode: pinned image closure, strict binding, irreversible runtime pinning.
+       0 off, 1 the compiler, 2 the compiler and its macro plugins. */
     uint8_t ci_once;
 } TlHost;
 

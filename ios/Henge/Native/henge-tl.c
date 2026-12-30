@@ -2535,16 +2535,16 @@ static int ci_probe_swift_runtime(char *err, size_t errlen) {
 #endif
 
 static int ci_latch_mode_locked(int ci_once) {
-    int want = ci_once ? 1 : 0;
+    if (ci_once < 0 || ci_once > 2) return 0;
     if (!g_ci_mode_latched) {
         if (atomic_load_explicit(&g_ci_host_ready, memory_order_relaxed) ||
             atomic_load(&g_ci_active_slots) != 0 || g_ci_slot_mask != 0)
             return 0;
-        atomic_store_explicit(&g_ci_once, want, memory_order_release);
+        atomic_store_explicit(&g_ci_once, ci_once, memory_order_release);
         g_ci_mode_latched = 1;
         return 1;
     }
-    return atomic_load_explicit(&g_ci_once, memory_order_relaxed) == want;
+    return atomic_load_explicit(&g_ci_once, memory_order_relaxed) == ci_once;
 }
 
 int henge_tl_ci_init_mode(int ci_once) {
@@ -2596,7 +2596,7 @@ static int ci_init_host(HengeDualMapping *jit, char *err, size_t errlen) {
     g_ci_host.snapshot_data = ci_once ? 0 : 1;
     g_ci_host.require_snapshot = ci_once ? 0 : 1;
     g_ci_host.strict = ci_once ? 1 : 0;
-    g_ci_host.ci_once = ci_once ? 1 : 0;
+    g_ci_host.ci_once = (uint8_t)ci_once;
     g_ci_host.defer_init = 1;
     g_ci_host.forbid_resolvers = 1;
     g_ci_host.environ_ptr = ci_environ_ptr;

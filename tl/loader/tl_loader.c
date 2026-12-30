@@ -97,6 +97,7 @@ struct TlImage {
     int run_count;
     int missing_count;
     int ephemeral;
+    int ci_index;
     uint8_t *rx_spans[TL_MAX_SEGS];
     size_t rx_lens[TL_MAX_SEGS];
     TlRxEntry *rx_cache;
@@ -154,7 +155,7 @@ static _Atomic int g_nrx_cache;
 static int g_ci_once_tx_used;
 static int g_ci_once_registered;
 static char g_ci_once_root[PATH_MAX];
-static uint16_t g_ci_once_seen_mask;
+static uint32_t g_ci_once_seen_mask;
 
 typedef struct {
     const char *rel;
@@ -162,7 +163,9 @@ typedef struct {
     const char *sha256;
 } TlCiOnceAllowEntry;
 
-static const TlCiOnceAllowEntry g_ci_once_allow[15] = {
+enum { CI_ONCE_PLAIN_IMAGES = 15, CI_ONCE_MACRO_IMAGES = 31 };
+
+static const TlCiOnceAllowEntry g_ci_once_allow[CI_ONCE_MACRO_IMAGES] = {
     {"usr/bin/swift-frontend", 166545952, "7feaaeba3e1d7d9a82518f43920f33fc8564d4129579a3dceb52ecd7efce9abe"},
     {"usr/lib/swift/host/compiler/lib_CompilerSwiftBasicFormat.dylib", 523584, "63909d4203ccfbde668618daa1ba83a5a2c8c858b5109819098af988a06de454"},
     {"usr/lib/swift/host/compiler/lib_CompilerSwiftCompilerPluginMessageHandling.dylib", 904016, "6a8f3d6f025cd214ca06fb896de4bd03bf873a23b25654932fb0b5b1f4ec1bc9"},
@@ -178,7 +181,33 @@ static const TlCiOnceAllowEntry g_ci_once_allow[15] = {
     {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntaxMacroExpansion.dylib", 779664, "3b9119930c4e5a8be3b5b64e288f4e5a81a7de3feb7490fac20ac3dfa0470d73"},
     {"usr/lib/swift/host/compiler/lib_CompilerSwiftSyntaxMacros.dylib", 168944, "432fd0fb5bd3f191675027166a9699fcdbce89eb7c83379ad8cf0c349f2290d1"},
     {"usr/lib/swift/host/compiler/lib_CompilerSwiftWarningControl.dylib", 371552, "e9dfe268e9954e3fadc984fb9a4a5553a478be9b917f310392c2bf5463920a9c"},
+    {"usr/lib/swift/host/plugins/libObservationMacros.dylib", 202352, "7d58ddcb881a88fa6c56a4bb1e319627057d8d6b9a98a79ffb0156b7121fb87c"},
+    {"usr/lib/swift/host/libSwiftBasicFormat.dylib", 199616, "cf2d31929a1eb66be3b8dada8214363c91b9d17e6c4847b41d7124410a6f1a79"},
+    {"usr/lib/swift/host/libSwiftCompilerPluginMessageHandling.dylib", 910048, "31c8fc67802d06b662947bbe20ab1b2e7068b9ea18308cc92d3e1e8eee34993c"},
+    {"usr/lib/swift/host/libSwiftDiagnostics.dylib", 249760, "43bd1704c028523f5dacfaaa345dff1162dbb4896c245c5829ef05f821698e74"},
+    {"usr/lib/swift/host/libSwiftIfConfig.dylib", 423968, "896c9a3fe50c3b1d676f881385916881fd6c8c0fb19bfa0e1da2c2159d14d876"},
+    {"usr/lib/swift/host/libSwiftInProcPluginServer.dylib", 93312, "fb3de0ecda61a095b9c4c46511b2b4936a9b281b3865074c4b1bf004309c2c41"},
+    {"usr/lib/swift/host/libSwiftLibraryPluginProvider.dylib", 108144, "62cff1165f8be0944d5fc6e28420cd795bce2b9a94a6c6bacc8bed2197360dd5"},
+    {"usr/lib/swift/host/libSwiftOperators.dylib", 258720, "b70b57ffcabe081151c31a00063d279e84f6a63474cf13446c591e897ed2e49c"},
+    {"usr/lib/swift/host/libSwiftParser.dylib", 2284144, "5e9517d2456d19d8dbf79b163e201859fd54ccc3612b0492707e932eea5465e3"},
+    {"usr/lib/swift/host/libSwiftParserDiagnostics.dylib", 1034624, "53d2555c7cf1748f49d3048db7c6b32d9735343431eccff3ede1eb5009357aa3"},
+    {"usr/lib/swift/host/libSwiftSyntax.dylib", 13515152, "5dc969f7b38fa259c83b34c58382ba48b40ad80f2666c359f0a62f372f2a4bb6"},
+    {"usr/lib/swift/host/libSwiftSyntaxBuilder.dylib", 1046464, "bd517ae88955303feb365e151a70e9468802fc4470fab3e31ccf0e9c398d6f01"},
+    {"usr/lib/swift/host/libSwiftSyntaxMacroExpansion.dylib", 452480, "e01d2458cf7f23ecc5a418fc6bb42a49eff7f4f203d746e664f634486baf3ca2"},
+    {"usr/lib/swift/host/libSwiftSyntaxMacros.dylib", 180192, "b2b078a0519bfec59f28f18ba9005aee19ee3e8782c29beca6fb42c6ac674194"},
+    {"usr/lib/swift/host/plugins/testing/libTestingMacros.dylib", 1013728, "5512e12ddc685a0db852c734cb7de678285173fa10a81448c8ddbb7ded3d64fa"},
+    {"usr/lib/swift/host/plugins/libSwiftUIMacros.dylib", 291200, "9000f4dfa09d50b925b45f2bfdc50d87d2635096f72806964e40175c648e6471"},
 };
+
+/* Bit j of entry i: image i imports @rpath/<leaf of image j>. */
+static const uint32_t g_ci_once_imports[CI_ONCE_MACRO_IMAGES] = {
+    0x00007ffe, 0x00000400, 0x00003faa, 0x00000400, 0x00000508, 0x00000f8a, 0x00000faa, 0x00000508,
+    0x00000408, 0x0000050a, 0x00000000, 0x0000070a, 0x00002faa, 0x00000faa, 0x00000faa, 0x17cd0000,
+    0x02000000, 0x1fcd0000, 0x02000000, 0x07c50000, 0x1fef0000, 0x1fcf0000, 0x02840000, 0x02040000,
+    0x02850000, 0x00000000, 0x03850000, 0x17cd0000, 0x07cd0000, 0x1fcd0000, 0x16860000,
+};
+/* Images the compiler opens at run time: the plugin server, then Observation, Testing and SwiftUI. */
+static const uint8_t g_ci_once_roots[] = {20, 15, 29, 30};
 static _Atomic int g_jit_mode_atomic;
 static int g_code_alias = -1;
 static int g_data_inplace = -1;
@@ -1237,10 +1266,30 @@ static int expand_path(TlImage *im, const char *in, char *out, size_t len) {
     return expand_path_with_exe(im, exe, in, out, len);
 }
 
+static TlImage *ci_once_load_pinned(int idx, char *err, size_t errlen) {
+    char path[PATH_MAX], real[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", g_ci_once_root, g_ci_once_allow[idx].rel) >= (int)sizeof path ||
+        !realpath(path, real) || strcmp(path, real) != 0)
+        return set_err(err, errlen, "%s: pinned image is missing or reached through a symlink", g_ci_once_allow[idx].rel), NULL;
+    return load_one(real, err, errlen);
+}
+
+static TlImage *ci_once_load_import(const TlImage *im, const char *name, char *err, size_t errlen) {
+    for (int i = 0; !strncmp(name, "@rpath", 6) && i < CI_ONCE_MACRO_IMAGES; i++)
+        if ((g_ci_once_imports[im->ci_index] >> i & 1) && !strcmp(name + 6, strrchr(g_ci_once_allow[i].rel, '/')))
+            return ci_once_load_pinned(i, err, errlen);
+    return set_err(err, errlen, "%s: %s is not a pinned import", im->path, name), NULL;
+}
+
 static int load_deps(TlImage *im, char *err, size_t errlen) {
     for (int i = 0; i < im->ndeps; i++) {
         TlDep *dep = &im->deps[i];
         const char *name = dep->install_name;
+        if (name[0] == '@' && g_host->ci_once == 2) {
+            dep->tl = ci_once_load_import(im, name, err, errlen);
+            if (!dep->tl) return -1;
+            continue;
+        }
         if (name[0] == '@') {
             char path[PATH_MAX];
             if (expand_path(im, name, path, sizeof path) && file_exists(path)) {
@@ -3536,12 +3585,18 @@ static void collect_init_order_rec(TlImage *im, TlVisitSet *vs, TlVisitSet *orde
     (void)visit_mark(order, im);
 }
 
+static int ci_once_is_root(const TlImage *im) {
+    return g_host && g_host->ci_once == 2 && memchr(g_ci_once_roots, im->ci_index, sizeof g_ci_once_roots) != NULL;
+}
+
 static int prepare_init_order(TlImage *im, TlVisitSet *order) {
     visit_init(order);
     if (!im) return 0;
     TlVisitSet vs;
     visit_init(&vs);
     collect_init_order_rec(im, &vs, order);
+    for (int i = 0; i < g_norder; i++)
+        if (ci_once_is_root(g_order[i])) collect_init_order_rec(g_order[i], &vs, order);
     int failed = vs.overflow || order->overflow;
     visit_free(&vs);
     if (failed) {
@@ -3976,7 +4031,11 @@ static int is_pending_image(const TlImage *im) {
     return 0;
 }
 
-static int ci_once_verify_image(const TlImage *im, char *err, size_t errlen) {
+static int ci_once_image_count(void) {
+    return g_host->ci_once == 2 ? CI_ONCE_MACRO_IMAGES : CI_ONCE_PLAIN_IMAGES;
+}
+
+static int ci_once_verify_image(TlImage *im, char *err, size_t errlen) {
     int idx = -1;
     if (g_npending == 0) {
         size_t plen = strlen(im->path), rlen = strlen(g_ci_once_allow[0].rel);
@@ -3989,7 +4048,7 @@ static int ci_once_verify_image(const TlImage *im, char *err, size_t errlen) {
     } else {
         size_t rlen = strlen(g_ci_once_root);
         if (rlen > 0 && !strncmp(im->path, g_ci_once_root, rlen) && im->path[rlen] == '/')
-            for (int i = 1; i < 15; i++)
+            for (int i = 1; i < ci_once_image_count(); i++)
                 if (!strcmp(im->path + rlen + 1, g_ci_once_allow[i].rel)) { idx = i; break; }
     }
     if (idx < 0) return set_err(err, errlen, "%s: binary is not in pinned allowlist", im->path), -1;
@@ -4008,7 +4067,8 @@ static int ci_once_verify_image(const TlImage *im, char *err, size_t errlen) {
 #else
     return set_err(err, errlen, "%s: SHA-256 verification unavailable on this host", im->path), -1;
 #endif
-    g_ci_once_seen_mask |= (uint16_t)(1u << idx);
+    g_ci_once_seen_mask |= 1u << idx;
+    im->ci_index = idx;
     return 0;
 }
 
@@ -4333,6 +4393,9 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
     }
     /* Phase 1: Stage, parse, resolve dependencies, and validate all preconditions at 0 B JIT arena cost. */
     TlImage *exe = load_one(real, err, errlen);
+    if (g_host->ci_once == 2)
+        for (size_t i = 0; exe && i < sizeof g_ci_once_roots; i++)
+            if (!ci_once_load_pinned(g_ci_once_roots[i], err, errlen)) exe = NULL;
     int n = g_npending;
     TlImage *batch[512];
     if (n > 0) memcpy(batch, g_pending, (size_t)n * sizeof *batch);
@@ -4340,8 +4403,8 @@ static TlImage *load_and_link_locked(const char *path, int ns, int allow_defer,
         rollback_pending_locked();
         return NULL;
     }
-    if (g_host->ci_once && (n != 15 || g_ci_once_seen_mask != 0x7FFFu)) {
-        set_err(err, errlen, "%s: incomplete pinned image closure (%d/15)", exe->path, n);
+    if (g_host->ci_once && (n != ci_once_image_count() || g_ci_once_seen_mask != (1u << n) - 1)) {
+        set_err(err, errlen, "%s: incomplete pinned image closure (%d/%d)", exe->path, n, ci_once_image_count());
         rollback_pending_locked();
         return NULL;
     }
@@ -4603,7 +4666,7 @@ static TlImage *load_and_link(TlHost *host, const char *path, int ns, char *err,
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &tx.old_cancel);
     pthread_mutex_lock(&g_lock);
     if (host && host->ci_once) {
-        if (ns != 1 || g_ci_once_tx_used || g_ci_once_registered || g_norder != 0 || g_images != NULL ||
+        if (host->ci_once > 2 || ns != 1 || g_ci_once_tx_used || g_ci_once_registered || g_norder != 0 || g_images != NULL ||
             !quiescent_locked() || (g_host && g_host != host)) {
             pthread_mutex_unlock(&g_lock);
             pthread_setcancelstate(tx.old_cancel, NULL);
@@ -4987,11 +5050,23 @@ static int is_system_path(const char *p) {
     return !strncmp(p, "/usr/lib/", 9) || !strncmp(p, "/System/", 8);
 }
 
+static TlImage *ci_once_open_root(const char *path, int ns) {
+    TlImage *found = NULL;
+    pthread_rwlock_rdlock(&g_reg_lock);
+    for (int i = 0; i < g_norder && !found; i++)
+        if (g_order[i]->linked && g_order[i]->ns == ns && ci_once_is_root(g_order[i]) && !strcmp(g_order[i]->path, path))
+            found = g_order[i];
+    pthread_rwlock_unlock(&g_reg_lock);
+    return found;
+}
+
 static void *rt_dlopen(const char *path, int mode) {
     int ns = ns_of(__builtin_return_address(0));
     TlImage *exe = main_of(ns);
     if (!path) return exe ? (void *)exe : dlopen(NULL, mode);
     if (g_host && g_host->ci_once) {
+        TlImage *root = ci_once_open_root(path, ns);
+        if (root) return root;
         if (!is_system_path(path) || strstr(path, ".."))
             return rt_set_dlerror("dlopen(%s) is disabled in single-use mode", path), NULL;
         char buf[PATH_MAX];

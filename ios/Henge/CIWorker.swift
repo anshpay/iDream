@@ -125,7 +125,7 @@ final class CIWorker: ObservableObject {
         let envMap: [String: String]
         let stdinData: Data?
         let reqMutableEpoch: UInt64?
-        var ciOnce: Bool = false
+        var ciProfile: Int32 = 0
     }
 
     private final class QueuedJob {
@@ -216,15 +216,43 @@ final class CIWorker: ObservableObject {
     private var mutableEpoch: UInt64 = 1
     private let bootID: String = UUID().uuidString
     private let bootDate: Date = Date()
-    private let ciOnceMode: Bool
+    private let ciProfile: Int32
+    private var ciOnceMode: Bool { ciProfile != 0 }
     private var swiftConsumed = false
     private var authToken: String = ""
     private var cacheEpoch: String = ""
 
     private init() {
-        let once = ProcessInfo.processInfo.arguments.contains("--ci-mode=swift")
-        self.ciOnceMode = once
-        _ = henge_tl_ci_init_mode(once ? 1 : 0)
+        let profile = Self.profile(ProcessInfo.processInfo.arguments)
+        self.ciProfile = henge_tl_ci_init_mode(profile) == 0 ? profile : -1
+    }
+
+    private static func profile(_ arguments: [String]) -> Int32 {
+        func flags(_ name: String) -> [String] {
+            arguments.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(name) }
+        }
+        let mode = flags("--ci-mode"), macros = flags("--ci-macros")
+        if macros.isEmpty && (mode.isEmpty || mode == ["--ci-mode=pool"]) { return 0 }
+        if macros.isEmpty && mode == ["--ci-mode=swift"] { return 1 }
+        return mode == ["--ci-mode=swift"] && macros == ["--ci-macros"] ? 2 : -1
+    }
+
+    private static func isForbiddenMacroModeArg(_ arg: String) -> Bool {
+        let pattern = "^@|(^|=)-+(load(=|$)|config|[a-z-]*plugin|X(?!cc$)|mllvm|mmlir|W[alp],|for-linker|driver-mode|interpret)"
+        return NSString(string: arg).range(of: pattern, options: .regularExpression).location != NSNotFound
+    }
+
+    private static func macroPluginArgs(compiler: String) -> [String]? {
+        let suffix = "/bin/swift-frontend"
+        guard let real = realpath(compiler, nil) else { return nil }
+        defer { free(real) }
+        let path = String(cString: real)
+        guard path.hasSuffix(suffix) else { return nil }
+        let host = path.dropLast(suffix.count) + "/lib/swift/host/"
+        return ["-in-process-plugin-server-path", host + "libSwiftInProcPluginServer.dylib"]
+            + ["libObservationMacros", "testing/libTestingMacros", "libSwiftUIMacros"].flatMap {
+                ["-load-plugin-library", host + "plugins/\($0).dylib"]
+            }
     }
 
     private var docsURL: URL {
@@ -425,7 +453,7 @@ final class CIWorker: ObservableObject {
 
     func start() {
         queue.async {
-            guard !self.networkMode || self.runGeneration == 0 else { return }
+            guard self.ciProfile >= 0, !self.networkMode || self.runGeneration == 0 else { return }
             self.shouldRun = true
             self.startLocked()
         }
@@ -1460,6 +1488,7 @@ final class CIWorker: ObservableObject {
                 "boot_id": bootID,
                 "active_connections": activeConnections.count
             ]
+            if ciProfile == 2 { payload["ci_macros"] = true }
             if isAuthorized(req.headers) {
                 payload["documents"] = docsURL.path
             }
@@ -1723,6 +1752,10 @@ final class CIWorker: ObservableObject {
                 sendJSON(400, ["ok": false, "pre_dispatch": true, "error": "Too many arguments (max \(Self.maxArgsCount))"], on: conn, connID: connID)
                 return nil
             }
+            if ciProfile == 2 && (rawArgs.first != "-frontend" || rawArgs.contains(where: Self.isForbiddenMacroModeArg)) {
+                sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Macro mode requires -frontend first and forbids plugin, pass-through, interpret and response file options"], on: conn, connID: connID)
+                return nil
+            }
             var extraArgs: [String] = []
             extraArgs.reserveCapacity(rawArgs.count)
             var argUsesSharedMutable = false
@@ -1764,6 +1797,13 @@ final class CIWorker: ObservableObject {
                 } else {
                     extraArgs.append(arg)
                 }
+            }
+            if ciProfile == 2 {
+                guard let pluginArgs = Self.macroPluginArgs(compiler: binPath) else {
+                    sendJSON(403, ["ok": false, "pre_dispatch": true, "error": "Compiler path cannot be resolved"], on: conn, connID: connID)
+                    return nil
+                }
+                extraArgs.insert(contentsOf: pluginArgs, at: 1)
             }
 
             let envMap: [String: String]
@@ -1896,7 +1936,7 @@ final class CIWorker: ObservableObject {
             }
             return RunSpec(binPath: binPath, cwdPath: cwdPath, ownedJobDir: ownJobDir, canCleanupCwd: canCleanupCwd,
                            resolvedStdinPath: resolvedStdinPath, reqTimeout: reqTimeout, extraArgs: extraArgs,
-                           envMap: envMap, stdinData: stdinData, reqMutableEpoch: reqMutableEpoch, ciOnce: ciOnceMode)
+                           envMap: envMap, stdinData: stdinData, reqMutableEpoch: reqMutableEpoch, ciProfile: ciProfile)
         }
     }
 
@@ -2263,7 +2303,7 @@ final class CIWorker: ObservableObject {
         capture.stderr_buf = captureBufs.stderr.assumingMemoryBound(to: UInt8.self)
         capture.stderr_cap = captureBufs.capacity
         var startTimeout = startTimeout
-        if job.ciOnce { retainGuestStrings = true }
+        if job.ciProfile != 0 { retainGuestStrings = true }
         let rc: Int32 = cArgv.withUnsafeBufferPointer { ab in
             cEnvp.withUnsafeBufferPointer { eb in
                 let avPtr = UnsafePointer<UnsafePointer<CChar>?>(OpaquePointer(ab.baseAddress))
@@ -2276,7 +2316,7 @@ final class CIWorker: ObservableObject {
                         job.cwdPath,
                         finalInPath.isEmpty ? nil : finalInPath,
                         { $0!.assumingMemoryBound(to: (() -> Int32).self).pointee() }, ctx,
-                        job.ciOnce ? 1 : 0,
+                        job.ciProfile,
                         &capture,
                         &errBuf, errBuf.count
                     )
